@@ -1,0 +1,141 @@
+name: apks
+
+# Builds the PICO companion app and the MR anchors app from source, checks them with apkguard
+# and, on a v* tag, publishes them with SHA256SUMS and the signing-certificate fingerprint.
+#
+# Signing: set these repository secrets once so every build has the same key (needed for
+# updates and for the fingerprint pin in apk-sources.json):
+#   VRASSIST_KEYSTORE_B64   base64 of a .jks/.keystore
+#   VRASSIST_KEYSTORE_PASSWORD, VRASSIST_KEY_ALIAS, VRASSIST_KEY_PASSWORD
+# Without them the workflow signs with a throwaway key: fine for testing, not for releases.
+
+on:
+  push:
+    branches: [main, pico-voice-client, apk-pipeline]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: 4.6.3
+  BUILD_TOOLS: 35.0.1
+
+jobs:
+  gateway-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pytest
+      - run: cd gateway && python -m pytest -q
+
+  apks:
+    runs-on: ubuntu-24.04
+    needs: gateway-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - uses: android-actions/setup-android@v3
+      - name: SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;${BUILD_TOOLS}" "ndk;28.1.13356709" "cmake;3.10.2.4988404"
+
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.VRASSIST_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.VRASSIST_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VRASSIST_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.VRASSIST_KEY_PASSWORD }}
+        run: |
+          ks="$RUNNER_TEMP/release.keystore"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$ks"
+            echo "SIGNING=release" >> "$GITHUB_ENV"
+          else
+            KS_PASS=throwaway KEY_ALIAS=ci KEY_PASS=throwaway
+            keytool -genkeypair -keystore "$ks" -storepass "$KS_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 30 -dname "CN=vrassist CI throwaway"
+            echo "SIGNING=throwaway" >> "$GITHUB_ENV"
+          fi
+          {
+            echo "VRASSIST_KEYSTORE=$ks"; echo "VRASSIST_KEYSTORE_PASSWORD=$KS_PASS"
+            echo "VRASSIST_KEY_ALIAS=$KEY_ALIAS"; echo "VRASSIST_KEY_PASSWORD=$KEY_PASS"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$ks"; echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KEY_ALIAS"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KS_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Companion app (pico-app)
+        run: |
+          cd pico-app
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+          mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/vrassist-pico.apk
+
+      - name: Godot + export templates
+        run: |
+          base=https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable
+          curl -fsSL -o godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip && mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 "$RUNNER_TEMP/godot"
+          curl -fsSL -o tpl.tpz "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          t=~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          mkdir -p "$t" && unzip -q tpl.tpz -d tpl && mv tpl/templates/* "$t/"
+
+      - name: MR anchors app (mr-app)
+        run: |
+          cd mr-app
+          ./fetch-addons.sh
+          mkdir -p android/build
+          unzip -qo ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/android_source.zip -d android/build
+          touch android/build/.gdignore
+          "$RUNNER_TEMP/godot" --headless -e --path . --quit || true   # creates editor settings + imports
+          cfg=$(ls ~/.config/godot/editor_settings-*.tres)
+          {
+            echo "export/android/android_sdk_path = \"$ANDROID_HOME\""
+            echo "export/android/java_sdk_path = \"$JAVA_HOME\""
+          } >> "$cfg"
+          "$RUNNER_TEMP/godot" --headless --path . --import || true
+          "$RUNNER_TEMP/godot" --headless --path . --export-release "PICO 4 Ultra" ../dist/vrassist-mr-pico.apk
+          test -s ../dist/vrassist-mr-pico.apk
+
+      - name: MR smoke test against the gateway
+        run: |
+          ffmpeg -version >/dev/null 2>&1 || sudo apt-get install -y ffmpeg
+          ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:duration=0.4" -ac 1 -b:a 32k reply.mp3
+          pip install pytest
+          python mr-app/tests/run_smoke.py "$RUNNER_TEMP/godot" reply.mp3
+
+      - name: apkguard
+        run: |
+          pip install pytest
+          APK=dist/vrassist-pico.apk python -m pytest -q scripts
+          cd dist
+          for a in *.apk; do python ../scripts/apkguard.py info "$a" --json; done | tee apks.jsonl
+          sha256sum *.apk > SHA256SUMS
+          echo "signing=$SIGNING" | tee -a SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vrassist-apks
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: apks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: vrassist-apks, path: dist}
+      - name: Refuse throwaway-signed releases
+        run: grep -q "signing=release" dist/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS
+            dist/apks.jsonl

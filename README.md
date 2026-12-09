@@ -130,6 +130,12 @@ What comes next is in [docs/roadmap.md](docs/roadmap.md).
 - There is no way to bind the PICO button to the assistant on consumer PICO OS. Hands-free mode
   or the notification's "Mluvit" button are the triggers. A wake word (openWakeWord) is the next step.
 
+## Installing APKs
+
+`scripts/apkguard.py` installs only APKs whose package and signing certificate are pinned in
+`apk-sources.json`; CI (`.github/workflows/apks.yml`) builds both apps from source. See
+[scripts/README.md](scripts/README.md).
+
 ## Tests
 
 ```bash

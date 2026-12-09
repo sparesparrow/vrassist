@@ -1,0 +1,14 @@
+{
+  "packages": {
+    "cz.sparesparrow.vrassist": {
+      "source": "https://github.com/sparesparrow/vrassist/releases",
+      "certs": [],
+      "note": "Pin the release key: scripts/apkguard.py pin <apk> --source ... after the first CI release"
+    },
+    "cz.sparesparrow.vrassist.mr": {
+      "source": "https://github.com/sparesparrow/vrassist/releases",
+      "certs": [],
+      "note": "Same release key as the companion app"
+    }
+  }
+}
