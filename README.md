@@ -1,142 +1,96 @@
-# VR MIDI Piano Controller
+# vrassist
 
-**Meta Quest 1 + ESP32-S3 MIDI Bridge**
+The [android-assistant](https://github.com/sparesparrow/android-assistant) voice assistant,
+in a PICO 4 Ultra headset.
 
-Turn your Quest VR headset into a MIDI controller. Point your Touch controllers at virtual piano keys, assign colors, and play music through your DAW.
-
-## Architecture
+The headset is a thin client. The whole stack (ElevenLabs STT, `claude -p` with the
+android-assistant MCP tools, ElevenLabs TTS, the AI-app drivers, Tasker) keeps running where it
+already works: the rooted phone. The PICO only records the question and plays the answer.
 
 ```
-Quest 1 (Unity) → Bluetooth Serial → ESP32-S3 → USB MIDI → DAW
+PICO 4 Ultra                               rooted phone (Debian PRoot)
+┌───────────────────────────┐   Tailscale   ┌──────────────────────────────────────────────┐
+│ VR Assist app (pico-app/) │──── HTTPS ───▶│ tailscale serve :443                          │
+│  mic foreground service,  │               │  └─ gateway/pico_gateway.py  127.0.0.1:8790   │
+│  VAD, hands-free loop     │◀── reply mp3 ─│      └─ voice/http_trigger.py 127.0.0.1:8780  │
+│ or the PICO browser page  │               │          └─ assistant.sh: STT → claude → TTS  │
+└───────────────────────────┘               └──────────────────────────────────────────────┘
 ```
 
-- **Quest 1**: VR piano with raycast laser pointer, color assignment UI
-- **ESP32-S3**: Bluetooth-to-MIDI bridge, USB Device class-compliant
-- **Protocol**: Binary `<START><NOTE><VEL><CMD><END>` at 115200 baud
+Why not run everything on the headset: PICO OS 5 (Android 14) can't be rooted reliably, adb on
+loopback does not survive a reboot without root, the Android 14 phantom-process killer reaps
+Termux/PRoot jobs, and without Google Play Services the AI-app drivers don't work. The full
+comparison is in [docs/pico-port.md](docs/pico-port.md).
 
-## Quick Start
+## What is in here
 
-### Prerequisites
-- Meta Quest 1 (or Quest 2/3)
-- ESP32-S3 dev board
-- PC with DAW (Ableton, FL Studio, etc.)
-- Unity 2021.3 LTS + Meta XR All-In-One SDK
+| Path | What it is |
+|---|---|
+| `gateway/pico_gateway.py` | The only thing the headset talks to. One voice turn, its status and stop: no shell, adb or MCP tools. Python stdlib only. |
+| `gateway/web/` | A browser client for the PICO browser: tap to talk, or hands-free with voice-activity detection. No install needed. |
+| `gateway/pico-gateway.sh` | `setup` (token + the `tailscale serve` line), `run`, `token`. |
+| `pico-app/` | The native companion APK: a microphone foreground service that keeps listening when you switch to another panel. Java, no dependencies, about 32 KB. |
+| `docs/legacy-midi-piano.md`, `unity-app/`, `esp32-firmware/` | The original Quest 1 MIDI piano prototype. It continues in [VRMIDIPiano](https://github.com/sparesparrow/VRMIDIPiano). |
 
-### 1. ESP32 Firmware
+## Setup
+
+### 1. Phone (where android-assistant runs)
 
 ```bash
-cd esp32-firmware
-pio run --target upload
+cd /root && git clone https://github.com/sparesparrow/vrassist
+vrassist/gateway/pico-gateway.sh setup        # token in ~/.config/vrassist/pico-token
+tailscale serve --bg --https=443 http://127.0.0.1:8790
+vrassist/gateway/pico-gateway.sh run          # or add it to phone-services ensure
 ```
 
-**Connections:**
-- GPIO 4: Sustain pedal (optional)
-- GPIO 5: WS2812B LED strip (optional)
-- GPIO 8/9: I2C OLED display (optional)
-- USB: To PC for MIDI
+- The gateway uses the existing trigger, so `phone/phone-services ensure` must have
+  `http_trigger.py` running. Its token is read from `/root/voice-assistant/state/http-token`.
+- `--audio-dir` must be the trigger's `VA_OUT_DIR` (default `/sdcard/VoiceAssistant`), because
+  the trigger only accepts recordings from there. Recordings go to `pico/` inside it and are
+  deleted after each turn.
+- `tailscale serve` gives a real TLS certificate. The browser client needs it: the PICO browser
+  only allows the microphone on HTTPS pages.
 
-### 2. Unity VR App
+### 2. Headset
 
-1. Open `unity-app/` in Unity 2021.3
-2. Import Meta XR All-In-One SDK
-3. Build for Android (API 29+)
-4. Sideload to Quest via SideQuest or ADB
+1. Developer mode: Settings → General → About → tap Software Version 7 times; turn on USB debugging.
+2. Sideload Tailscale (`adb install tailscale.apk` from pkgs.tailscale.com) and sign in to the same tailnet.
+3. Pick a client:
+   - **Browser (try it first):** open `https://<phone>.<tailnet>.ts.net/#token=<token>` once.
+     The token is kept in the browser and removed from the address bar.
+   - **App (for hands-free in the background):**
+     ```bash
+     adb install -r vrassist-pico.apk
+     adb shell am start -n cz.sparesparrow.vrassist/.MainActivity \
+       --es url https://<phone>.<tailnet>.ts.net --es token "$(ssh phone cat ~/.config/vrassist/pico-token)"
+     ```
+     Allow the microphone and notifications when asked. The app must be opened once after each
+     reboot: Android 14 lets a microphone foreground service start only from a visible app.
 
-**Setup:**
-- Pair Quest with ESP32 Bluetooth ("VR-Piano-ESP32")
-- Launch VR app
-- Point controller at keys, pull trigger to play
-- Use color palette to assign key colors
+## Using it
 
-### 3. DAW Configuration
+- **Mluvit**: tap, speak, tap again (or just stop talking: 1.3 s of silence sends it).
+- **Handsfree**: listens continuously; speech above 2 % of full scale for 100 ms starts a
+  question, 1.3 s of silence sends it. These are the same thresholds as android-assistant's
+  `audio.env`. The mic is closed while the answer plays, so the reply is never heard as the
+  next question.
+- **Nová konverzace**: the next question starts a new Claude session (otherwise follow-ups
+  within 10 minutes continue the same one, so "send it?" → "yes" confirmations work).
+- **Stop**: ends the running turn on the phone (`/stop`).
+- Typed questions go to `/v1/text`.
 
-1. Connect ESP32 to PC via USB
-2. Select "VR-Piano MIDI-Bridge" as MIDI input
-3. Load instrument plugin
-4. Play!
+## Limits on the PICO
 
-## Project Structure
+- The headset sleeps soon after you take it off, and nothing official turns that off. The
+  assistant is meant to be used while you wear it.
+- Whether the mic keeps working while a full-screen VR game is in front is not verified yet.
+  It works while a 2D panel is in front.
+- There is no way to bind the PICO button to the assistant on consumer PICO OS. Hands-free mode
+  or the notification's "Mluvit" button are the triggers. A wake word (openWakeWord) is the next step.
 
-```
-vr-midi/VRMIDIPiano/
-├── docs/
-│   └── architecture/
-│       └── system-design.md      # Protocol & data flow specs
-├── unity-app/
-│   └── Assets/
-│       └── Scripts/
-│           ├── VRPianoController.cs   # Raycast piano interaction
-│           ├── BluetoothMIDI.cs       # BT Serial communication
-│           └── ColorPicker.cs         # VR color palette UI
-├── esp32-firmware/
-│   ├── platformio.ini            # PlatformIO config
-│   └── src/
-│       └── main.cpp              # ESP32 bridge firmware
-├── tests/                        # Integration tests
-└── PROGRESS.md                   # Development log
-```
-
-## Protocol Specification
-
-### Binary Frame (5 bytes)
-
-| Byte | Field     | Value    | Description              |
-|------|-----------|----------|--------------------------|
-| 0    | START     | 0xAA     | Frame start marker       |
-| 1    | NOTE      | 0-127    | MIDI note number         |
-| 2    | VEL       | 0-127    | Velocity                 |
-| 3    | CMD       | 0x01/0x02| NOTE_ON / NOTE_OFF       |
-| 4    | END       | 0x55     | Frame end marker         |
-
-### MIDI Note Mapping (88 keys)
-
-Notes 21-108 mapped to A0-C8. Middle C = Note 60.
-
-## Hardware Features
-
-- **Sustain Pedal**: GPIO input with pullup
-- **LED Strip**: WS2812B syncs with VR key colors
-- **OLED Display**: Shows connection status, note count
-- **RTP-MIDI**: Optional Wi-Fi MIDI (compile-time flag)
-
-## Latency
-
-Target: <50ms end-to-end
-- VR Input: ~14ms (72Hz)
-- Bluetooth: ~10ms
-- USB MIDI: <10ms
-- DAW Buffer: ~20ms
-
-## Development
-
-### Multi-Agent Setup
-
-Project uses `claude` CLI with specialized agents defined in `agents.json`:
-- `@architect` - System design & protocols
-- `@unity-dev` - Unity VR implementation  
-- `@esp32-dev` - Embedded firmware
-- `@tester` - QA & latency testing
-- `@reviewer` - Code review
-- `@innovator` - Advanced features
-
-### Building
+## Tests
 
 ```bash
-# ESP32
-pio run -e esp32-s3
-
-# Unity (manual)
-# Build → Build Settings → Android → Build And Run
+cd gateway && python3 -m pytest -q                       # 11 tests, fake trigger
+cd pico-app && ./gradlew testReleaseUnitTest assembleRelease   # VAD, WAV, client tests + APK
 ```
-
-## License
-
-MIT - See LICENSE file
-
-## Credits
-
-Built with:
-- [MIDIUSB_ESP32](https://github.com/aselectroworks/MIDIUSB_ESP32)
-- [Arduino-AppleMIDI](https://github.com/lathoub/Arduino-AppleMIDI-Library)
-- [FastLED](https://github.com/FastLED/FastLED)
-- Meta XR SDK

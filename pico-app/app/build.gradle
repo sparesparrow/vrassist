@@ -1,0 +1,38 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'cz.sparesparrow.vrassist'
+    compileSdk 35
+    buildToolsVersion '35.0.1'
+    defaultConfig {
+        applicationId 'cz.sparesparrow.vrassist'
+        minSdk 29
+        targetSdk 34          // PICO OS 5 = Android 14
+        versionCode 1
+        versionName '0.1.0'
+    }
+    signingConfigs {
+        // Self-signed key for sideloading; set VRASSIST_KEYSTORE* to sign with your own.
+        release {
+            storeFile file(System.getenv('VRASSIST_KEYSTORE') ?: "${System.getProperty('user.home')}/.android/debug.keystore")
+            storePassword System.getenv('VRASSIST_KEYSTORE_PASSWORD') ?: 'android'
+            keyAlias System.getenv('VRASSIST_KEY_ALIAS') ?: 'androiddebugkey'
+            keyPassword System.getenv('VRASSIST_KEY_PASSWORD') ?: 'android'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+            signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

@@ -1,0 +1,7 @@
+pico-app/.gradle/
+pico-app/app/build/
+pico-app/build/
+pico-app/local.properties
+gateway/__pycache__/
+gateway/.pytest_cache/
+*.apk

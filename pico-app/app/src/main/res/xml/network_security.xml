@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HTTPS (tailscale serve) is the default. Cleartext is allowed because a Tailscale IP
+     (100.x.y.z) is already encrypted end to end by WireGuard; the gateway still needs its token. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors><certificates src="system" /></trust-anchors>
+    </base-config>
+</network-security-config>

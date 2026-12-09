@@ -1,0 +1,10 @@
+{
+  "name": "VR Assist",
+  "short_name": "VR Assist",
+  "description": "Hlasový asistent z telefonu (android-assistant) v headsetu PICO",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#06120f",
+  "theme_color": "#06120f",
+  "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]
+}
