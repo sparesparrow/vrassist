@@ -106,10 +106,8 @@ jobs:
 
       - name: MR smoke test against the gateway
         run: |
-          ffmpeg -version >/dev/null 2>&1 || sudo apt-get install -y ffmpeg
-          ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:duration=0.4" -ac 1 -b:a 32k reply.mp3
           pip install pytest
-          python mr-app/tests/run_smoke.py "$RUNNER_TEMP/godot" reply.mp3
+          python mr-app/tests/run_smoke.py "$RUNNER_TEMP/godot" mr-app/tests/reply.mp3
 
       - name: apkguard
         run: |

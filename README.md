@@ -140,6 +140,6 @@ What comes next is in [docs/roadmap.md](docs/roadmap.md).
 
 ```bash
 cd gateway && python3 -m pytest -q                       # 16 tests, fake trigger
-python3 mr-app/tests/run_smoke.py "$(which godot)" reply.mp3   # MR app end to end, headless
+python3 mr-app/tests/run_smoke.py "$(which godot)" mr-app/tests/reply.mp3   # MR app end to end, headless
 cd pico-app && ./gradlew testReleaseUnitTest assembleRelease   # VAD, WAV, client tests + APK
 ```
