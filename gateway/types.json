@@ -1,0 +1,62 @@
+{
+  "types": {
+    "light": {
+      "label": "Světlo",
+      "color": "#e6f5c8",
+      "prompts": [
+        {"id": "toggle", "label": "Zapnout / vypnout", "text": "Přepni {name}: když svítí, zhasni, jinak rozsviť."},
+        {"id": "evening", "label": "Ztlumit na večer", "text": "Nastav {name} na večerní světlo: jas kolem 30 % a teplou bílou (asi 2700 K)."},
+        {"id": "full", "label": "Plný jas", "text": "Nastav {name} na plný jas a neutrální bílou."},
+        {"id": "music", "label": "Barva podle hudby", "text": "Vyber barvu pro {name}, která sedí k tomu, co mi teď hraje, a nastav ji."},
+        {"id": "status", "label": "Jak svítí?", "text": "Řekni mi, jestli {name} svítí a jak je nastavené."}
+      ]
+    },
+    "thermostat": {
+      "label": "Termostat",
+      "color": "#ff6f59",
+      "prompts": [
+        {"id": "temp", "label": "Kolik je stupňů?", "text": "Jaká je teplota u objektu {name} a na kolik je nastavený?"},
+        {"id": "warmer", "label": "Přitopit o 1 °C", "text": "Zvyš cílovou teplotu na {name} o 1 °C."},
+        {"id": "cooler", "label": "Ubrat o 1 °C", "text": "Sniž cílovou teplotu na {name} o 1 °C."},
+        {"id": "eco", "label": "Úsporný režim", "text": "Přepni {name} do úsporného režimu."}
+      ]
+    },
+    "speaker": {
+      "label": "Reproduktor",
+      "color": "#9cc9ff",
+      "prompts": [
+        {"id": "play", "label": "Pustit hudbu", "text": "Pusť na {name} hudbu, která sedí k denní době."},
+        {"id": "quieter", "label": "Ztišit", "text": "Ztiš {name} zhruba o třetinu."},
+        {"id": "stop", "label": "Zastavit", "text": "Zastav přehrávání na {name}."},
+        {"id": "what", "label": "Co hraje?", "text": "Co teď hraje na {name}?"}
+      ]
+    },
+    "door": {
+      "label": "Dveře",
+      "color": "#c9b8ff",
+      "prompts": [
+        {"id": "leaving", "label": "Odcházím", "text": "Odcházím. Zhasni světla a vypni, co se dá, a připomeň mi, na co nemám zapomenout."},
+        {"id": "check", "label": "Je vše vypnuté?", "text": "Zkontroluj, jestli je všechno vypnuté, a řekni mi, co ještě běží."},
+        {"id": "home", "label": "Jsem doma", "text": "Jsem doma. Rozsviť a shrň mi, co se mezitím stalo v telefonu."}
+      ]
+    },
+    "desk": {
+      "label": "Pracovní místo",
+      "color": "#8fe3c8",
+      "prompts": [
+        {"id": "focus", "label": "Pracovní režim", "text": "Zapni pracovní režim: světlo na plný jas a neutrální bílou, ztlum notifikace."},
+        {"id": "brief", "label": "Co mě dnes čeká?", "text": "Shrň mi krátce, co mě dnes čeká, podle toho, co vidíš v telefonu."},
+        {"id": "break", "label": "Pauza", "text": "Dávám si pauzu: ztlum světlo a za 15 minut mi připomeň návrat."}
+      ]
+    },
+    "generic": {
+      "label": "Objekt",
+      "color": "#8fe3c8",
+      "prompts": [
+        {"id": "what", "label": "Co s tím umím?", "text": "Co všechno můžeš udělat s objektem {name}?"},
+        {"id": "note", "label": "Poslední poznámka", "text": "Co víš o objektu {name} z poznámek?"},
+        {"id": "toggle", "label": "Zapnout / vypnout", "text": "Přepni {name}."}
+      ]
+    }
+  }
+}

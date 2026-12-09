@@ -22,6 +22,15 @@ Endpoints (all but GET / , /app.js-style static files and /health need
   GET  /v1/status        {phase, busy, heard, reply, session_age_s}
   POST /v1/stop          ends the running turn
 
+Spatial objects (anchors in the room, see objects.py):
+  GET    /v1/objects                 {objects: [... with "menu"], types}
+  POST   /v1/objects                 create {name?, type, pose, props?} -> the object
+  PUT    /v1/objects/<id>            update any of name, type, pose, props
+  DELETE /v1/objects/<id>
+  POST   /v1/objects/<id>/ask        {"prompt": "<menu id>"} or {"text": "..."}; reply as /v1/turn
+  POST   /v1/objects/<id>/ask-audio  a recording; transcribed (assistant.sh --transcribe-only),
+                                     then asked with the object as context; reply as /v1/turn
+
 Safety, in line with android-assistant's remote.py:
   - refuses to listen on 0.0.0.0 / ::, refuses a token under 32 characters or a token file that
     other users can read;
@@ -35,14 +44,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # started with python -I
+import objects as objs  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -63,6 +77,8 @@ AUDIO_TYPES = {
     "audio/mpeg": "mp3",
 }
 TURN_TIMEOUT = 320  # http_trigger's own turn timeout is 300 s
+STT_TIMEOUT = 90
+OBJ_PATH = re.compile(r"^/v1/objects/([a-z0-9][a-z0-9-]{0,47})(/ask|/ask-audio)?$")
 TEXT_CAP = 4000
 
 
@@ -77,6 +93,8 @@ class Config:
         self.audio_dir = os.path.realpath(args.audio_dir)
         self.max_bytes = int(args.max_mb * 1024 * 1024)
         self.keep_recordings = args.keep_recordings
+        self.assistant = args.assistant
+        self.store = objs.Store(args.objects_file, objs.load_types(args.config_dir))
 
 
 def read_secret(path: str, min_len: int, name: str) -> str:
@@ -186,6 +204,7 @@ def make_handler(cfg: Config):
                 self.text(400, "empty body")
                 return None
             if n > cfg.max_bytes:
+                self.close_connection = True
                 self.text(413, f"recording over {cfg.max_bytes // (1024 * 1024)} MB")
                 return None
             return self.rfile.read(n)
@@ -214,12 +233,145 @@ def make_handler(cfg: Config):
                 if not self.authorized():
                     return
                 return self.status()
+            if path == "/v1/objects":
+                if not self.authorized():
+                    return
+                return self.json(200, cfg.store.listing())
             self.text(404, "not found")
+
+        def read_json(self):
+            body = self.read_body()
+            if body is None:
+                return None
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError:
+                self.text(400, "body must be JSON")
+                return None
+            if not isinstance(data, dict):
+                self.text(400, "body must be a JSON object")
+                return None
+            return data
+
+        def do_PUT(self):
+            if not self.host_ok():
+                return
+            m = OBJ_PATH.match(urlparse(self.path).path)
+            if not m or m.group(2):
+                return self.text(404, "not found")
+            if not self.authorized():
+                return
+            data = self.read_json()
+            if data is None:
+                return
+            try:
+                cfg.store.get(m.group(1))
+            except KeyError:
+                return self.text(404, "no such object")
+            try:
+                return self.json(200, cfg.store.put(m.group(1), data))
+            except objs.ObjectError as e:
+                return self.text(400, str(e))
+
+        def do_DELETE(self):
+            if not self.host_ok():
+                return
+            m = OBJ_PATH.match(urlparse(self.path).path)
+            if not m or m.group(2):
+                return self.text(404, "not found")
+            if not self.authorized():
+                return
+            return self.text(200, "deleted") if cfg.store.delete(m.group(1)) else self.text(404, "no such object")
+
+        def object_post(self, path: str) -> None:
+            if path == "/v1/objects":
+                data = self.read_json()
+                if data is None:
+                    return
+                try:
+                    return self.json(201, cfg.store.put(None, data))
+                except objs.ObjectError as e:
+                    return self.text(400, str(e))
+            m = OBJ_PATH.match(path)
+            if not m or not m.group(2):
+                return self.text(404, "not found")
+            try:
+                obj = cfg.store.get(m.group(1))
+            except KeyError:
+                return self.text(404, "no such object")
+            if m.group(2) == "/ask":
+                data = self.read_json()
+                if data is None:
+                    return
+                try:
+                    if isinstance(data.get("prompt"), str):
+                        text = cfg.store.prompt_text(obj, prompt_id=data["prompt"])
+                    else:
+                        text = cfg.store.prompt_text(obj, spoken=data.get("text"))
+                except objs.ObjectError as e:
+                    return self.text(400, str(e))
+                return self.turn({"text": text, "new": bool(data.get("new"))}, None)
+            path_ = self.save_recording()
+            if path_ is None:
+                return
+            try:
+                spoken = self.transcribe(path_)
+            finally:
+                if not cfg.keep_recordings:
+                    try:
+                        os.unlink(path_)
+                    except OSError:
+                        pass
+            if spoken is None:
+                return
+            text = cfg.store.prompt_text(obj, spoken=spoken)
+            return self.turn({"text": text, "new": False}, None, heard=spoken)
+
+        def save_recording(self):
+            ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            ext = AUDIO_TYPES.get(ctype)
+            if ext is None:
+                self.text(415, "send audio/webm, audio/ogg, audio/wav, audio/mp4 or audio/mpeg")
+                return None
+            body = self.read_body()
+            if body is None:
+                return None
+            folder = os.path.join(cfg.audio_dir, "pico")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"in-{int(time.time() * 1000)}-{secrets.token_hex(3)}.{ext}")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+            return path
+
+        def transcribe(self, path: str):
+            """assistant.sh --transcribe-only: the transcript, or None after replying."""
+            try:
+                p = subprocess.run([cfg.assistant, "--transcribe-only", path], capture_output=True,
+                                   text=True, timeout=STT_TIMEOUT)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                self.text(502, f"speech-to-text failed: {e.__class__.__name__}")
+                return None
+            if p.returncode == 3:
+                self.text(422, "no speech heard")
+                return None
+            if p.returncode != 0:
+                self.text(502, "speech-to-text failed")
+                return None
+            text = (p.stdout.strip().splitlines() or [""])[-1].strip()
+            if not text:
+                self.text(422, "no speech heard")
+                return None
+            return text
 
         def do_POST(self):
             if not self.host_ok():
                 return
             url = urlparse(self.path)
+            if url.path.startswith("/v1/objects"):
+                if not self.authorized():
+                    return
+                return self.object_post(url.path)
             if url.path not in ("/v1/turn", "/v1/text", "/v1/stop"):
                 return self.text(404, "not found")
             if not self.authorized():
@@ -240,19 +392,9 @@ def make_handler(cfg: Config):
                     return self.text(400, 'need "text"')
                 new = new or bool(data.get("new"))
                 return self.turn({"text": text.strip()[:TEXT_CAP], "new": new}, None)
-            ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
-            ext = AUDIO_TYPES.get(ctype)
-            if ext is None:
-                return self.text(415, "send audio/webm, audio/ogg, audio/wav, audio/mp4 or audio/mpeg")
-            body = self.read_body()
-            if body is None:
+            path = self.save_recording()
+            if path is None:
                 return
-            folder = os.path.join(cfg.audio_dir, "pico")
-            os.makedirs(folder, exist_ok=True)
-            path = os.path.join(folder, f"in-{int(time.time() * 1000)}-{secrets.token_hex(3)}.{ext}")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
             try:
                 self.turn({"audio": path, "new": new}, path)
             finally:
@@ -263,7 +405,7 @@ def make_handler(cfg: Config):
                         pass
 
         # -- actions -----------------------------------------------------------
-        def turn(self, payload: dict, _recording: str | None) -> None:
+        def turn(self, payload: dict, _recording: str | None, heard: str | None = None) -> None:
             try:
                 code, text = call_trigger(cfg, "POST", "/ask" + ("?new=1" if payload.get("new") else ""),
                                           payload, timeout=TURN_TIMEOUT)
@@ -279,7 +421,8 @@ def make_handler(cfg: Config):
                     mp3 = f.read()
             except OSError:
                 return self.text(502, "reply audio missing")
-            heard, reply = self.last_exchange()
+            last_heard, reply = self.last_exchange()
+            heard = heard if heard is not None else last_heard
             self.send(200, mp3, "audio/mpeg", {"X-Heard": header_text(heard), "X-Reply": header_text(reply),
                                               "Access-Control-Expose-Headers": "X-Heard, X-Reply"})
 
@@ -333,6 +476,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--audio-dir", default=os.environ.get("VA_OUT_DIR", "/sdcard/VoiceAssistant"),
                    help="must be the same directory http_trigger.py accepts (its VA_OUT_DIR)")
     p.add_argument("--max-mb", type=float, default=8.0)
+    p.add_argument("--config-dir", default=os.environ.get("PICO_GW_CONF_DIR", "~/.config/vrassist"),
+                   help="user types.json overrides live here")
+    p.add_argument("--objects-file", default=os.environ.get("PICO_GW_OBJECTS", "~/.config/vrassist/objects.json"))
+    p.add_argument("--assistant", default=os.environ.get("PICO_GW_ASSISTANT", "/root/voice-assistant/assistant.sh"),
+                   help="android-assistant's assistant.sh, used with --transcribe-only for object questions")
     p.add_argument("--keep-recordings", action="store_true", help="do not delete recordings after a turn")
     return p.parse_args(argv)
 

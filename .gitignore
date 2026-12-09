@@ -5,3 +5,4 @@ pico-app/local.properties
 gateway/__pycache__/
 gateway/.pytest_cache/
 *.apk
+builds/

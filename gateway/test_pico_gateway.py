@@ -1,4 +1,5 @@
 """Offline tests: a fake http_trigger stands in for android-assistant.  Run: python -m pytest -q"""
+import http.client
 import json
 import os
 import threading
@@ -21,6 +22,7 @@ class FakeTrigger:
         self.calls = []
         self.busy = False
         self.reply_path = None  # override to test path checks
+        self.mp3 = b"ID3fake-mp3"  # tests/run_smoke.py puts a real mp3 here
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -53,7 +55,7 @@ class FakeTrigger:
                     return self._send(503, "busy")
                 out = outer.reply_path or os.path.join(outer.audio_dir, "reply-1.mp3")
                 with open(os.path.join(outer.audio_dir, "reply-1.mp3"), "wb") as f:
-                    f.write(b"ID3fake-mp3")
+                    f.write(outer.mp3)
                 self._send(200, out)
 
             def log_message(self, *a):
@@ -75,9 +77,15 @@ def env(tmp_path):
     ttok.write_text(TRIGGER_TOKEN)
     ttok.chmod(0o600)
     fake = FakeTrigger(str(audio))
+    stt = tmp_path / "assistant.sh"
+    stt.write_text('#!/bin/sh\n[ "$1" = --transcribe-only ] || exit 9\n'
+                   'case "$(cat "$2")" in *silence*) exit 3;; esac\necho "ztlum to prosim {x}"\n')
+    stt.chmod(0o755)
     args = gw.parse_args(["--port", "0", "--allowed-hosts", "127.0.0.1,phone.tail.ts.net",
                           "--token-file", str(tok), "--trigger-url", fake.url,
-                          "--trigger-token-file", str(ttok), "--audio-dir", str(audio), "--max-mb", "1"])
+                          "--trigger-token-file", str(ttok), "--audio-dir", str(audio), "--max-mb", "1",
+                          "--config-dir", str(tmp_path / "conf"), "--objects-file", str(tmp_path / "conf" / "objects.json"),
+                          "--assistant", str(stt)])
     srv = gw.build_server(args)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -150,7 +158,11 @@ def test_status_is_trimmed(env):
 def test_rejects_wrong_type_and_oversize(env):
     base, fake, _ = env
     assert req(base, "/v1/turn", "POST", b"x", {"Content-Type": "text/plain"})[0] == 415
-    assert req(base, "/v1/turn", "POST", b"x" * (1024 * 1024 + 1), {"Content-Type": "audio/wav"})[0] == 413
+    try:  # the gateway answers 413 without reading the body, so the client may see a reset instead
+        assert req(base, "/v1/turn", "POST", b"x" * (1024 * 1024 + 1), {"Content-Type": "audio/wav"})[0] == 413
+    except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        assert isinstance(reason, (ConnectionError, http.client.HTTPException))
     assert fake.calls == []
 
 
@@ -185,3 +197,77 @@ def test_refuses_all_interfaces_and_weak_token(tmp_path):
     tok.chmod(0o644)
     with pytest.raises(SystemExit):
         gw.build_server(gw.parse_args(["--token-file", str(tok), "--trigger-token-file", str(tok)]))
+
+
+# -- spatial objects -----------------------------------------------------------------
+POSE = {"p": [1.2, 1.0, -0.8], "r": [0, 0, 0, 1]}
+
+
+def jreq(base, path, method="GET", obj=None):
+    body = json.dumps(obj).encode() if obj is not None else None
+    code, raw, _ = req(base, path, method, body, {"Content-Type": "application/json"})
+    try:
+        return code, json.loads(raw)
+    except json.JSONDecodeError:
+        return code, raw.decode()
+
+
+def test_object_lifecycle_and_menu(env):
+    base, _, _ = env
+    code, lamp = jreq(base, "/v1/objects", "POST", {"type": "light", "pose": POSE, "props": {"mqtt_topic": "zigbee2mqtt/lampa/set"}})
+    assert code == 201 and lamp["name"] == "Světlo 1" and lamp["props"]["mqtt_topic"] == "zigbee2mqtt/lampa/set"
+    assert [m["id"] for m in lamp["menu"]][:2] == ["toggle", "evening"]
+    code, upd = jreq(base, f"/v1/objects/{lamp['id']}", "PUT", {"name": "  Lampa   u gauče ", "pose": {"p": [0, 1, 0]}})
+    assert code == 200 and upd["name"] == "Lampa u gauče" and upd["pose"]["r"] == [0, 0, 0, 1]
+    code, listing = jreq(base, "/v1/objects")
+    assert code == 200 and len(listing["objects"]) == 1 and "light" in listing["types"]
+    assert jreq(base, f"/v1/objects/{lamp['id']}", "DELETE")[0] == 200
+    assert jreq(base, f"/v1/objects/{lamp['id']}", "DELETE")[0] == 404
+
+
+def test_object_validation(env):
+    base, _, _ = env
+    assert jreq(base, "/v1/objects", "POST", {"type": "light"})[0] == 400              # no pose
+    assert jreq(base, "/v1/objects", "POST", {"type": "toaster", "pose": POSE})[0] == 400
+    assert jreq(base, "/v1/objects", "POST", {"type": "light", "pose": {"p": [1e6, 0, 0]}})[0] == 400
+    assert jreq(base, "/v1/objects/zz", "PUT", {"name": "x"})[0] == 404
+    assert req(base, "/v1/objects", headers={"Authorization": ""})[0] == 401
+
+
+def test_menu_prompt_sends_context_and_learns_order(env):
+    base, fake, _ = env
+    _, lamp = jreq(base, "/v1/objects", "POST", {"name": "Lampa", "type": "light", "pose": POSE,
+                                                 "props": {"mqtt_topic": "zigbee2mqtt/lampa/set"}})
+    for _ in range(2):
+        code, body, headers = req(base, f"/v1/objects/{lamp['id']}/ask", "POST",
+                                  json.dumps({"prompt": "music"}).encode(), {"Content-Type": "application/json"})
+        assert code == 200 and body.startswith(b"ID3")
+    text = fake.calls[0][1]["text"]
+    assert "„Lampa“" in text and "zigbee2mqtt/lampa/set" in text and "mqtt_publish" in text
+    assert "Vyber barvu pro Lampa" in text
+    _, listing = jreq(base, "/v1/objects")
+    assert listing["objects"][0]["menu"][0]["id"] == "music"   # most used first
+    assert req(base, f"/v1/objects/{lamp['id']}/ask", "POST", json.dumps({"prompt": "nope"}).encode(),
+               {"Content-Type": "application/json"})[0] == 400
+
+
+def test_object_ask_audio_transcribes_then_asks(env):
+    base, fake, audio = env
+    _, spk = jreq(base, "/v1/objects", "POST", {"type": "speaker", "pose": POSE})
+    code, _, headers = req(base, f"/v1/objects/{spk['id']}/ask-audio", "POST", b"RIFF voice", {"Content-Type": "audio/wav"})
+    assert code == 200
+    assert unquote(headers["X-Heard"]) == "ztlum to prosim {x}"
+    text = fake.calls[-1][1]["text"]
+    assert "Požadavek: ztlum to prosim {x}" in text and "MQTT topic: není nastaven" in text
+    assert not any(n.startswith("in-") for n in os.listdir(audio / "pico"))
+    code, _, _ = req(base, f"/v1/objects/{spk['id']}/ask-audio", "POST", b"RIFF silence", {"Content-Type": "audio/wav"})
+    assert code == 422
+
+
+def test_objects_persist(env, tmp_path):
+    base, _, _ = env
+    jreq(base, "/v1/objects", "POST", {"type": "door", "pose": POSE})
+    import objects
+    st = objects.Store(str(tmp_path / "conf" / "objects.json"), objects.load_types(None))
+    assert [o["type"] for o in st.data["objects"].values()] == ["door"]
+    assert oct(os.stat(tmp_path / "conf" / "objects.json").st_mode & 0o777) == "0o600"
