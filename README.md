@@ -69,6 +69,24 @@ vrassist/gateway/pico-gateway.sh run          # or add it to phone-services ensu
      Allow the microphone and notifications when asked. The app must be opened once after each
      reboot: Android 14 lets a microphone foreground service start only from a visible app.
 
+## Without a phone (direct backend)
+
+The gateway can answer by itself: ElevenLabs speech-to-text, `claude -p`, ElevenLabs
+text-to-speech. No rooted phone and no android-assistant; it runs anywhere Claude Code runs
+(a desktop now, Termux + Debian PRoot on the headset as the next step).
+
+```bash
+export ELEVENLABS_API_KEY=...            # or --elevenlabs-key-file (chmod 600)
+PICO_GW_BACKEND=direct gateway/pico-gateway.sh run --model haiku
+```
+
+- Claude runs with `--permission-mode dontAsk` and only web search/fetch, plus any MCP servers in
+  `--mcp-config` (e.g. Home Assistant's MCP server for the anchors).
+- Follow-ups within 10 minutes continue the same Claude session; "Nová konverzace" starts a new one.
+- Personas: `~/.config/vrassist/personas.json` maps a persona id to a system prompt and an
+  ElevenLabs voice (the MIA crew can live here).
+- `/v1/status` says which backend answers (`trigger` or `direct`).
+
 ## Room anchors (mr-app)
 
 Build: `mr-app/fetch-addons.sh` once, then

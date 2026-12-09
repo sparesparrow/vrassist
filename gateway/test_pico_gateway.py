@@ -152,7 +152,7 @@ def test_status_is_trimmed(env):
     base, _, _ = env
     code, body, _ = req(base, "/v1/status")
     s = json.loads(body)
-    assert code == 200 and set(s) == {"phase", "busy", "heard", "reply", "session_age_s"}
+    assert code == 200 and set(s) == {"phase", "busy", "heard", "reply", "session_age_s", "backend"} and s["backend"] == "trigger"
 
 
 def test_rejects_wrong_type_and_oversize(env):

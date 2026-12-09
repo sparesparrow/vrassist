@@ -47,16 +47,14 @@ import os
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # started with python -I
 import objects as objs  # noqa: E402
+import backends  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -76,8 +74,6 @@ AUDIO_TYPES = {
     "audio/aac": "aac",
     "audio/mpeg": "mp3",
 }
-TURN_TIMEOUT = 320  # http_trigger's own turn timeout is 300 s
-STT_TIMEOUT = 90
 OBJ_PATH = re.compile(r"^/v1/objects/([a-z0-9][a-z0-9-]{0,47})(/ask|/ask-audio)?$")
 TEXT_CAP = 4000
 
@@ -88,9 +84,25 @@ class Config:
         self.port = args.port
         self.allowed_hosts = {h.strip().lower() for h in args.allowed_hosts.split(",") if h.strip()}
         self.token = read_secret(args.token_file, min_len=32, name="gateway token")
-        self.trigger_url = args.trigger_url.rstrip("/")
-        self.trigger_token = read_secret(args.trigger_token_file, min_len=8, name="trigger token")
         self.audio_dir = os.path.realpath(args.audio_dir)
+        if args.backend == "trigger":
+            self.backend = backends.TriggerBackend(
+                args.trigger_url, read_secret(args.trigger_token_file, min_len=8, name="trigger token"),
+                self.audio_dir, args.assistant)
+        else:
+            key = os.environ.get("ELEVENLABS_API_KEY") or (
+                read_secret(args.elevenlabs_key_file, min_len=16, name="ElevenLabs key") if args.elevenlabs_key_file else "")
+            if not key:
+                sys.exit("pico-gateway: --backend direct needs ELEVENLABS_API_KEY or --elevenlabs-key-file")
+            personas = {}
+            ppath = os.path.join(os.path.expanduser(args.config_dir), "personas.json")
+            if os.path.exists(ppath):
+                with open(ppath, encoding="utf-8") as f:
+                    personas = json.load(f).get("personas", {})
+            self.backend = backends.DirectBackend(
+                key, os.path.join(os.path.expanduser(args.config_dir), "state"), eleven_url=args.elevenlabs_url,
+                voice_id=args.voice_id, claude=args.claude, model=args.model, mcp_config=args.mcp_config,
+                allowed_tools=args.allowed_tools, personas=personas)
         self.max_bytes = int(args.max_mb * 1024 * 1024)
         self.keep_recordings = args.keep_recordings
         self.assistant = args.assistant
@@ -122,28 +134,6 @@ def host_without_port(value: str) -> str:
 def header_text(value: str) -> str:
     """UTF-8 text for an HTTP header: percent-encoded, capped."""
     return quote((value or "")[:TEXT_CAP], safe=" .,!?;:'()-")
-
-
-class TriggerError(Exception):
-    def __init__(self, code: int, text: str):
-        super().__init__(text)
-        self.code = code
-        self.text = text
-
-
-def call_trigger(cfg: Config, method: str, path: str, body: dict | None = None,
-                 timeout: float = 15) -> tuple[int, str]:
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(cfg.trigger_url + path, data=data, method=method,
-                                 headers={"X-Token": cfg.trigger_token,
-                                          "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace").strip()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace").strip()
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        raise TriggerError(502, f"voice trigger unreachable: {getattr(e, 'reason', e)}") from e
 
 
 def make_handler(cfg: Config):
@@ -345,22 +335,10 @@ def make_handler(cfg: Config):
             return path
 
         def transcribe(self, path: str):
-            """assistant.sh --transcribe-only: the transcript, or None after replying."""
-            try:
-                p = subprocess.run([cfg.assistant, "--transcribe-only", path], capture_output=True,
-                                   text=True, timeout=STT_TIMEOUT)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                self.text(502, f"speech-to-text failed: {e.__class__.__name__}")
-                return None
-            if p.returncode == 3:
-                self.text(422, "no speech heard")
-                return None
-            if p.returncode != 0:
-                self.text(502, "speech-to-text failed")
-                return None
-            text = (p.stdout.strip().splitlines() or [""])[-1].strip()
-            if not text:
-                self.text(422, "no speech heard")
+            """The transcript, or None after replying with the error."""
+            code, text = cfg.backend.transcribe(path)
+            if code != 200:
+                self.text(code, text)
                 return None
             return text
 
@@ -406,56 +384,22 @@ def make_handler(cfg: Config):
 
         # -- actions -----------------------------------------------------------
         def turn(self, payload: dict, _recording: str | None, heard: str | None = None) -> None:
-            try:
-                code, text = call_trigger(cfg, "POST", "/ask" + ("?new=1" if payload.get("new") else ""),
-                                          payload, timeout=TURN_TIMEOUT)
-            except TriggerError as e:
-                return self.text(e.code, e.text)
-            if code != 200:
-                return self.text(code if code in (400, 503, 504) else 502, text or "assistant failed")
-            reply_path = os.path.realpath(text.splitlines()[-1] if text else "")
-            if not (reply_path.startswith(cfg.audio_dir + os.sep) and reply_path.endswith(".mp3")):
-                return self.text(502, "assistant returned an unexpected reply path")
-            try:
-                with open(reply_path, "rb") as f:
-                    mp3 = f.read()
-            except OSError:
-                return self.text(502, "reply audio missing")
-            last_heard, reply = self.last_exchange()
-            heard = heard if heard is not None else last_heard
-            self.send(200, mp3, "audio/mpeg", {"X-Heard": header_text(heard), "X-Reply": header_text(reply),
-                                              "Access-Control-Expose-Headers": "X-Heard, X-Reply"})
-
-        def last_exchange(self) -> tuple[str, str]:
-            try:
-                code, text = call_trigger(cfg, "GET", "/status")
-                if code == 200:
-                    s = json.loads(text)
-                    return str(s.get("heard", "")), str(s.get("reply", ""))
-            except (TriggerError, json.JSONDecodeError, AttributeError):
-                pass
-            return "", ""
+            r = cfg.backend.ask(text=payload.get("text"), audio=payload.get("audio"),
+                                new=bool(payload.get("new")), persona=payload.get("persona"), heard=heard)
+            if r.code != 200:
+                return self.text(r.code, r.error or "assistant failed")
+            self.send(200, r.audio, "audio/mpeg", {"X-Heard": header_text(r.heard), "X-Reply": header_text(r.reply),
+                                                  "Access-Control-Expose-Headers": "X-Heard, X-Reply"})
 
         def status(self) -> None:
-            try:
-                code, text = call_trigger(cfg, "GET", "/status")
-            except TriggerError as e:
-                return self.text(e.code, e.text)
+            code, data = cfg.backend.status()
             if code != 200:
-                return self.text(502, "status failed")
-            try:
-                s = json.loads(text)
-            except json.JSONDecodeError:
-                return self.text(502, "status was not JSON")
-            keep = ("phase", "busy", "heard", "reply", "session_age_s")
-            return self.json(200, {k: s.get(k) for k in keep})
+                return self.text(code, str(data))
+            return self.json(200, dict(data, backend=cfg.backend.name))
 
         def proxy_simple(self, method: str, path: str) -> None:
-            try:
-                code, text = call_trigger(cfg, method, path)
-            except TriggerError as e:
-                return self.text(e.code, e.text)
-            self.text(200 if code == 200 else 502, text)
+            code, text = cfg.backend.stop()
+            self.text(code, text)
 
         def log_message(self, fmt, *a):  # no request bodies, no tokens
             sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % a))
@@ -470,12 +414,21 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--allowed-hosts", default=os.environ.get("PICO_GW_ALLOWED_HOSTS", "127.0.0.1,localhost"),
                    help="comma-separated Host names, e.g. phone.tailnet-name.ts.net")
     p.add_argument("--token-file", default=os.environ.get("PICO_GW_TOKEN_FILE", "~/.config/vrassist/pico-token"))
+    p.add_argument("--backend", choices=("trigger", "direct"), default=os.environ.get("PICO_GW_BACKEND", "trigger"),
+                   help="trigger: android-assistant on a rooted phone; direct: ElevenLabs + claude -p from here")
     p.add_argument("--trigger-url", default=os.environ.get("PICO_GW_TRIGGER", "http://127.0.0.1:8780"))
     p.add_argument("--trigger-token-file",
                    default=os.environ.get("PICO_GW_TRIGGER_TOKEN_FILE", "/root/voice-assistant/state/http-token"))
     p.add_argument("--audio-dir", default=os.environ.get("VA_OUT_DIR", "/sdcard/VoiceAssistant"),
                    help="must be the same directory http_trigger.py accepts (its VA_OUT_DIR)")
     p.add_argument("--max-mb", type=float, default=8.0)
+    p.add_argument("--elevenlabs-key-file", default=os.environ.get("PICO_GW_ELEVENLABS_KEY_FILE", ""))
+    p.add_argument("--elevenlabs-url", default="https://api.elevenlabs.io")
+    p.add_argument("--voice-id", default=os.environ.get("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb"))
+    p.add_argument("--claude", default=os.environ.get("PICO_GW_CLAUDE", "claude"), help="Claude Code CLI (direct backend)")
+    p.add_argument("--model", default=os.environ.get("PICO_GW_MODEL"), help="e.g. haiku or sonnet (direct backend)")
+    p.add_argument("--mcp-config", default=os.environ.get("PICO_GW_MCP_CONFIG"), help="MCP servers for claude -p (direct)")
+    p.add_argument("--allowed-tools", default="WebSearch,WebFetch", help="built-in tools claude -p may use (direct)")
     p.add_argument("--config-dir", default=os.environ.get("PICO_GW_CONF_DIR", "~/.config/vrassist"),
                    help="user types.json overrides live here")
     p.add_argument("--objects-file", default=os.environ.get("PICO_GW_OBJECTS", "~/.config/vrassist/objects.json"))
