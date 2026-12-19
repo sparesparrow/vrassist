@@ -44,10 +44,18 @@ function paintPanel(c,s,hover){
  text('Ozvěna XR',49,69,55,ink)
  const measured=s.live&&!s.probe&&!s.game
  text(measured?'ŽIVÁ DATA PŘES JOIN':s.map&&!s.game?'SIMULACE WI-FI  ·  MAPA':'SIMULACE WI-FI',47,151,27,blue)
- text(s.game?'Odezva zóny '+'ABC'[s.zone]:s.probe?'Signál u sondy':measured?'Živě · '+(liveName()||'čekám'):'Signál u robota',45,216,40,ink,'left',450)
- text(Lab.signal(s)+' %',40,307,111,blue)
- c.save();c.translate(45,369);graph(c,410,s.map&&!s.game?51:89,s);c.restore()
- if(s.map&&!s.game){
+ if(measured){
+   const d=liveDetails()
+   text(d.source,45,202,35,ink,'left',410)
+   text(d.reading?Lab.signal(s)+' %':'—',43,267,76,blue)
+   text(d.reading||'',45,331,31,ink,'left',410)
+   text(d.status,45,375,27,d.stale?'#94530a':ink,'left',410)
+ }else{
+   text(s.game?'Odezva zóny '+'ABC'[s.zone]:s.probe?'Signál u sondy':'Signál u robota',45,216,40,ink,'left',450)
+   text(Lab.signal(s)+' %',40,307,111,blue)
+ }
+ c.save();c.translate(45,measured?406:369);graph(c,410,measured?55:s.map&&!s.game?51:89,s,'#f9fbff');c.restore()
+ if(s.map&&!s.game&&!measured){
   const bar=c.createLinearGradient(128,0,354,0)
   Lab.colors.forEach((v,i)=>bar.addColorStop(i/(Lab.colors.length-1),v))
   c.fillStyle=bar;c.fillRect(128,443,226,17)

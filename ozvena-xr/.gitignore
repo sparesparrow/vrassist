@@ -1,0 +1,9 @@
+*.prj.xml
+relay-token
+relay-host
+relay-key.pem
+relay-cert.pem
+join-key
+ozvena-join-key
+ozvena-aliases
+__pycache__/

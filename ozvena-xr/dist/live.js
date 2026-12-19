@@ -6,7 +6,7 @@
 //  {"v":1,"src":"router","t":<ms of the last sample>,"dt":<ms between samples>,
 //   "rssi":{"<link>":[-52,-53,null,...]},      measured dBm per link (null = no reading)
 //   "motion":{"<link>":[0.1,0.7,...]}}         0..1 motion score from a CSI-capable device
-// The relay adds "rt", its own receive time, so device clock skew does not shift the graph.
+// The relay adds receive time "rt" and SSE send time "st" (milliseconds on the same clock).
 const Live=(()=>{
  const NAME=/^[A-Za-z0-9_.-]{1,32}$/
  const MAX_LINKS=16,MAX_SAMPLES=120,KEEP_MS=120000
@@ -27,17 +27,17 @@ const Live=(()=>{
  // Returns a normalised copy, or throws with a short reason. Input is untrusted.
  function validate(m){
    if(typeof m==='string'){
-     const i=m.indexOf('ozvena=:=')
-     m=JSON.parse(i>=0?m.slice(i+9):m)
+     m=JSON.parse(m.startsWith('ozvena=:=')?m.slice(9):m)
    }
    if(!m||typeof m!=='object'||m.v!==1)throw new Error('not an Ozvena v1 message')
-   if(!NAME.test(m.src||''))throw new Error('bad src')
+   if(typeof m.src!=='string'||!NAME.test(m.src))throw new Error('bad src')
    if(!Number.isFinite(m.t)||m.t<0)throw new Error('bad t')
    if(!Number.isFinite(m.dt)||m.dt<50||m.dt>60000)throw new Error('bad dt')
    const rssi=series(m.rssi,v=>v>=-120&&v<=0),motion=series(m.motion,v=>v>=0&&v<=1)
    if(!Object.keys(rssi).length&&!Object.keys(motion).length)throw new Error('no readings')
    const out={v:1,src:m.src,t:m.t,dt:m.dt,rssi,motion}
    if(Number.isFinite(m.rt))out.rt=m.rt
+   if(Number.isFinite(m.st))out.st=m.st
    return out
  }
  // dBm to the 0-100 % scale of the lab: -90 dBm and below is 0 %, -30 dBm and above is 100 %.
@@ -45,16 +45,20 @@ const Live=(()=>{
  const fresh=()=>({links:{},order:[]})
  // Adds a validated message. now = receiver clock (ms). Returns the keys that got new samples.
  function ingest(store,m,now){
-   const lag=Math.max(0,Math.min(30000,(m.rt??now)-m.t)),touched=[]
+   const received=m.rt??now
+   const transit=Math.max(0,Math.min(30000,received-m.t))
+   const replay=Math.max(0,(m.st??received)-received),touched=[]
    for(const [kind,group] of [['rssi',m.rssi],['m',m.motion]])for(const [name,values] of Object.entries(group)){
      const key=m.src+'/'+name
      let link=store.links[key]
      if(!link){link=store.links[key]={key,name,src:m.src,pts:[]};store.order.push(key)}
      values.forEach((v,i)=>{
        if(v===null)return
-       const at=now-lag-(values.length-1-i)*m.dt
-       let p=link.pts.find(q=>Math.abs(q.at-at)<m.dt/2)
-       if(!p){p={at};link.pts.push(p)}
+       const offset=(values.length-1-i)*m.dt
+       const at=now-transit-replay-offset, sample=m.t-offset
+       // Match the sensor's timestamp, independent of browser and SSE delivery jitter.
+       let p=link.pts.find(q=>q.sample===sample)
+       if(!p){p={at,sample};link.pts.push(p)}
        p[kind]=v
      })
      link.pts.sort((a,b)=>a.at-b.at)
@@ -82,7 +86,8 @@ const Live=(()=>{
    const link=store.links[key]
    if(!link||!link.pts.length)return null
    const last=link.pts[link.pts.length-1],withRssi=[...link.pts].reverse().find(p=>p.rssi!==undefined)
-   return {key,name:link.name,src:link.src,rssi:withRssi?.rssi??null,value:value(last),age:(now-last.at)/1000,motion:motion(link,last.at)}
+   const age=Math.max(0,now-last.at)/1000,stale=age>=30
+   return {key,name:link.name,src:link.src,rssi:withRssi?.rssi??null,value:value(last),age,stale,motion:stale?null:motion(link,last.at)}
  }
  // Browser only. base = '' for the page's own origin, or the relay's https://host:port.
  function connect(base,onMessage,onState){

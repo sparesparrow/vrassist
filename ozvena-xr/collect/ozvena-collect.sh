@@ -21,7 +21,7 @@
 #   --aliases FILE     lines "MAC name"; with it, iw reports only the listed stations under those names
 #   --every SEC        seconds between readings (default 1)
 #   --batch N          readings per push (default 10; one push every 10 s)
-#   --count N          stop after N pushes (default 0: run until stopped)
+#   --count N          stop after N batches, exit nonzero if any failed (default 0: continuous)
 #   --key-file FILE    file with the Join API key (default: $JOIN_API_KEY, then join-mcp's secrets.json)
 #   --dry-run          print each message instead of sending it
 #
@@ -59,15 +59,28 @@ case $batch in ''|*[!0-9]*) die "--batch must be a number" ;; esac
 case $count in ''|*[!0-9]*) die "--count must be a number" ;; esac
 if [ "$batch" -lt 1 ] || [ "$batch" -gt 120 ]; then die "--batch must be 1..120"; fi
 [ -z "$aliases" ] || [ -r "$aliases" ] || die "cannot read $aliases"
-dt_ms=$(awk -v s="$every" 'BEGIN{ printf "%d", s*1000 }')
+dt_ms=$(awk -v s="$every" 'BEGIN{ if (s ~ /^[0-9]+([.][0-9]+)?$/) printf "%d", s*1000; else print 0 }')
 if [ "$dt_ms" -lt 50 ] || [ "$dt_ms" -gt 60000 ]; then die "--every must be 0.05..60 s"; fi
+# Some OpenWrt BusyBox builds support integer sleep only. Never spin on an invalid delay.
+if [ $((dt_ms % 1000)) -eq 0 ]; then
+  every=$((dt_ms / 1000))
+elif ! sleep 0.001 2>/dev/null; then
+  die "sleep needs whole seconds here: use --every 1 or install fractional sleep"
+fi
 
 if [ "$source_kind" = auto ]; then
   if command -v iw >/dev/null 2>&1 && iw dev 2>/dev/null | grep -q Interface; then source_kind=iw
   elif command -v termux-wifi-connectioninfo >/dev/null 2>&1; then source_kind=termux
   else source_kind=dumpsys; fi
 fi
-case $source_kind in iw|termux|dumpsys) ;; *) die "--source: iw, termux or dumpsys" ;; esac
+case $source_kind in
+  iw) command -v iw >/dev/null || die "iw missing: install iw on the router" ;;
+  termux) command -v termux-wifi-connectioninfo >/dev/null || die "install termux-api and the Termux:API app" ;;
+  dumpsys)
+    dumpsys_cmd=${DUMPSYS:-dumpsys}
+    command -v "${dumpsys_cmd%% *}" >/dev/null || die "dumpsys unavailable: use authorized adb or Termux:API" ;;
+  *) die "--source: iw, termux or dumpsys" ;;
+esac
 if [ "$source_kind" = iw ] && [ -z "$ifaces" ]; then
   ifaces=$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}')
   [ -n "$ifaces" ] || die "iw: no wireless interface"
@@ -87,10 +100,12 @@ sample() {
             print name, $2; mac = ""
           }' ;;
     termux)
-      v=$(termux-wifi-connectioninfo 2>/dev/null | sed -n 's/.*"rssi"[^-0-9]*\(-\{0,1\}[0-9][0-9]*\).*/\1/p' | head -n 1)
+      v=$(timeout 10 termux-wifi-connectioninfo 2>/dev/null | sed -n 's/.*"rssi"[[:space:]]*:[[:space:]]*\(-\{0,1\}[0-9][0-9]*\).*/\1/p' | head -n 1)
       [ -n "$v" ] && echo "$link $v" ;;
     dumpsys)
-      v=$(${DUMPSYS:-dumpsys} wifi 2>/dev/null | sed -n 's/.*RSSI: \(-[0-9][0-9]*\).*/\1/p' | head -n 1)
+      # The command may include an adb prefix.
+      # shellcheck disable=SC2086
+      v=$($dumpsys_cmd wifi 2>/dev/null | sed -n 's/.*RSSI: \(-[0-9][0-9]*\).*/\1/p' | head -n 1)
       [ -n "$v" ] && echo "$link $v" ;;
   esac
 }
@@ -128,7 +143,8 @@ api_key() {
 }
 
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 20 "$1"
+  # curl reads the URL on stdin to keep the key out of the process list.
+  if command -v curl >/dev/null 2>&1; then printf 'url = "%s"\n' "$1" | curl -q -fsS --max-time 20 --config -
   elif command -v uclient-fetch >/dev/null 2>&1; then uclient-fetch -q -T 20 -O - "$1"
   else wget -q -T 20 -O - "$1"; fi
 }
@@ -138,39 +154,49 @@ push() {
     shared.*|[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) target="deviceId=$(urlencode "$device")" ;;
     *) target="deviceNames=$(urlencode "$device")" ;;
   esac
-  reply=$(fetch "${JOIN_API:-https://joinjoaomgcd.appspot.com}/_ah/api/messaging/v1/sendPush?apikey=$(urlencode "$key")&$target&text=$(urlencode "ozvena=:=$1")" 2>/dev/null)
+  reply=$(fetch "${JOIN_API:-https://joinjoaomgcd.appspot.com}/_ah/api/messaging/v1/sendPush?apikey=$(urlencode "$key")&$target&text=$(urlencode "ozvena=:=$1")" 2>/dev/null) || return 1
   printf '%s' "$reply" | grep -q '"success" *: *true'
 }
 
 if [ "$dry" = 0 ]; then
+  command -v curl >/dev/null || command -v uclient-fetch >/dev/null || command -v wget >/dev/null ||
+    die "install curl or uclient-fetch with TLS support"
   [ -n "$device" ] || die "--device (or OZVENA_DEVICE) is required: the Join device running the relay"
   key=$(api_key)
   [ -n "$key" ] || die "no Join API key: set JOIN_API_KEY, --key-file, or run 'npx -y mcp-server-join setup'"
 fi
 
 tmp=$(mktemp "${TMPDIR:-/tmp}/ozvena.XXXXXX") || die "mktemp failed"
-trap 'rm -f "$tmp"' EXIT INT TERM
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' INT TERM
 say "source $source_kind, sensor '$src', a push every $batch readings of ${every}s"
-sent=0
+sent=0 failed=0
 while :; do
   : > "$tmp"
   i=0
   while [ "$i" -lt "$batch" ]; do
     sample | sed "s/^/$i /" >> "$tmp"
     i=$((i + 1))
-    [ "$i" -lt "$batch" ] && sleep "$every"
+    if [ "$i" -lt "$batch" ]; then sleep "$every" || die "sleep failed"; fi
   done
   msg=$(to_json "$(date +%s)000" < "$tmp")
   if [ -z "$msg" ]; then
-    say "no reading in this batch (not connected, or no stations)"
+    failed=1
+    case $source_kind in
+      iw) say "no valid RSSI: check iw permissions, interface, connected stations and alias MACs" ;;
+      termux) say "no valid RSSI: check Wi-Fi, Termux:API, location and nearby devices permissions" ;;
+      dumpsys) say "no valid RSSI: check Wi-Fi, adb authorization or dumpsys permissions" ;;
+    esac
   elif [ "$dry" = 1 ]; then
     printf '%s\n' "$msg"
   elif push "$msg"; then
     say "sent $(printf '%s' "$msg" | grep -o '"[A-Za-z0-9_.-]*":\[' | wc -l | tr -d ' ') link(s)"
   else
+    failed=1
     say "Join push failed (check the key, the device name and the network)"
   fi
   sent=$((sent + 1))
   [ "$count" -gt 0 ] && [ "$sent" -ge "$count" ] && break
-  sleep "$every"
+  sleep "$every" || die "sleep failed"
 done
+exit "$failed"

@@ -31,7 +31,7 @@ Pro dřevo, cihlu a beton jsou zvoleny ilustrativní koeficienty 0,007, 0,019 a 
 
 ## Živá data přes Join
 
-V režimu **Živě** ukazuje karta signálu, kterou měří tvůj router a telefony. Ostatní části laboratoře zůstávají simulací. Cesta dat:
+V režimu **Živě** ukazuje karta sílu signálu naměřenou routerem a telefony. Ostatní části laboratoře zůstávají simulací. Cesta dat:
 
 ```
 router (OpenWrt, iw)  ─┐
@@ -53,41 +53,121 @@ PICO Browser ◀── HTTPS + SSE ── relay/ozvena-relay.mjs ◀── 127.0
 
 `t` je čas posledního vzorku v ms, `dt` je rozestup vzorků a `null` znamená chybějící měření. Jména obsahují jen písmena, číslice a znaky `_ . -` (nejvýš 32). Zpráva smí mít nejvýš 16 spojení a 120 vzorků na spojení. Relé každou zprávu ověří funkcí `Live.validate` z `dist/live.js`, přidá čas příjmu `rt` a dál pošle jen ověřená pole.
 
-### 1. Relé na tabletu (Termux nebo Debian PRoot, Node 18+)
+### 1. T Tablet 2 a lokální zkouška relé
+
+Na tabletu i telefonech používej **nativní Termux**. Termux, Termux:Boot a případně Termux:API instaluj ze stejného zdroje, aby měly kompatibilní podpisy. Příkazy spouštěj ze složky `ozvena-xr` v soukromém úložišti Termuxu. Rezervuj tabletu v DHCP stabilní IPv4 adresu. Místo `192.168.1.50` níže použij jeho adresu.
 
 ```sh
-sh relay/make-cert.sh 192.168.1.50          # IP tabletu v LAN, certifikát do ~/.config/ozvena
-node relay/ozvena-relay.mjs --cert ~/.config/ozvena/relay-cert.pem --key ~/.config/ozvena/relay-key.pem
+pkg install nodejs-lts python openssl-tool curl termux-services
+termux-setup-storage
+sh relay/make-cert.sh 192.168.1.50
+cfg="$HOME/.config/ozvena"
+node relay/ozvena-relay.mjs --host "$(cat "$cfg/relay-host")" \
+  --cert "$cfg/relay-cert.pem" --key "$cfg/relay-key.pem"
 ```
 
-Při prvním spuštění vznikne token `~/.config/ozvena/relay-token` (práva 600). Stránka a stream běží na `https://<IP>:8791/` a příjem pro Tasker na `http://127.0.0.1:8792/ozvena/ingest`, dostupném jen z tabletu. Zápis vždy vyžaduje hlavičku `X-Token`.
+První start vytvoří soukromý `relay-token`. Skript pro certifikát uloží i adresu do `relay-host`. Pokud už máš odpovídající certifikát ze starší verze, stačí doplnit tento soubor jediným řádkem s IPv4 adresou. Při změně IP vygeneruj nový certifikát.
 
-### 2. Tasker na tabletu
+V druhém okně Termuxu zkontroluj stav a předej jednu testovací dávku přímo na tablet. Token se načte ze souboru.
 
 ```sh
-python3 tasker/build-ozvena-relay.py /sdcard/Download/Ozvena.prj.xml
+cfg="$HOME/.config/ozvena"
+status() {
+  curl -fsS --cacert "$cfg/relay-cert.pem" "https://$(cat "$cfg/relay-host"):8791/ozvena/status"
+  echo
+}
+status
+printf 'X-Token: %s\n' "$(cat "$cfg/relay-token")" | \
+  curl -sS -H @- -H 'Content-Type: application/json' -w '\nHTTP %{http_code}\n' \
+  --data "{\"v\":1,\"src\":\"test\",\"t\":$(date +%s)000,\"dt\":1000,\"rssi\":{\"wifi\":[-58]}}" \
+  http://127.0.0.1:8792/ozvena/ingest
+status
 ```
 
-V Taskeru importuj projekt (dlouhý stisk na liště projektů → Import). Pak v UI vytvoř profil: **Event → Plugin → Join → Command**, filtr příkazu `ozvena=:=`, úloha **OZ Relay**. Úloha najde text příkazu v proměnných události, zapíše ho do souboru a pošle ho přes `nc` na relé. Když relé neběží, zobrazí hlášku „Ozvena relay: …“. Join i Tasker vyřaď z optimalizace baterie.
+Čekej HTTP 202 a zvýšení čítače `received` o jednu dávku. Před ostrým provozem relé restartuj a znovu načti stránku, aby zdroj `test` zmizel. HTTP 401 značí nesprávný token, 400 chybná data a 413 tělo nad 16 KiB.
 
-### 3. Sběr dat
+**Síť a soukromí.** Port 8792 je dostupný jen na tabletu. Na 8791 běží stránka, stav a SSE pro čtení bez přihlášení a také příjem s tokenem. Stav a stream dovolují CORS. Používej důvěryhodnou LAN, omez přístup firewallem a porty nepřesměrovávej do internetu. Přes Join odcházejí jména zdrojů, čas a měření. Používej jen vlastní zařízení a přezdívky.
 
-Na routeru s OpenWrt (potřebuje `iw` a `uclient-fetch` s SSL, nebo `curl`):
+### 2. Kalibrace Joinu v Taskeru
+
+1. V Joinu ověř název **T Tablet 2**, příjem push zpráv a integraci s Taskerem. Povol Taskeru přístup do `/sdcard/Tasker`. U Joinu, Taskeru i Termuxu povol běh na pozadí.
+2. V Termuxu vygeneruj samostatný testovací projekt bez tokenu.
+
+   ```sh
+   python3 tasker/build-ozvena-relay.py --calibrate /sdcard/Download/OzvenaTest.prj.xml
+   ```
+
+3. V Taskeru podrž lištu projektů, vyber **Import** a načti soubor. Vytvoř jediný profil **Event → Plugin → Join → Command** s filtrem `ozvena=:=*` a přiřaď mu **OZ Calibrate**. Podle verze může být událost označená jako příchozí push.
+4. Pošli přes Join na tablet jednu zkušební dávku z kroku 3. Kalibrace vypíše jen dostupné názvy a formáty proměnných. Čítač relé se zatím nezmění. Pokud se profil nespustí, ověř v Joinu doručení, přesnou shodu filtru a historii běhu Taskeru. Pokud žádná proměnná neodpovídá, otevři v editoru úlohy seznam proměnných události lupou a přidej její název ke kalibraci přes `--variable`.
+5. Do následujícího příkazu dosaď nalezenou proměnnou místo ukázkového `jtext`. Přednost má údaj označený „příkaz“. Samotný JSON je povolen jen v explicitně zvolené proměnné.
+
+   ```sh
+   python3 tasker/build-ozvena-relay.py --variable jtext /sdcard/Download/Ozvena.prj.xml
+   ```
+
+6. Importuj projekt **Ozvena** a ve stávajícím profilu nahraď kalibraci úlohou **OZ Relay**. V nastavení úlohy nastav **Collision Handling → Run Both Together**, aby souběžné dávky z různých zařízení mohly doběhnout. Každý běh používá vlastní dočasný soubor. Odstraň exporty z Download po importu. Produkční XML obsahuje token a Android nemusí na sdíleném úložišti respektovat práva souboru. Generátor existující export nepřepisuje.
+7. Při vypnutých ostatních zdrojích zopakuj jednu dávku. Porovnej `status` před a po odeslání. `received` musí stoupnout právě o jednu dávku a `rejected` zůstat stejné. Při 401 znovu vygeneruj projekt s tokenem běžícího relé. Při chybě spojení ověř port 8792, oprávnění k souborům a dostupnost `nc -q` v shellu Taskeru.
+
+### 3. Zdroje a jednotlivé dávky
+
+Na každém odesílateli ulož Join API klíč jako jeden řádek do soukromého souboru s právy 600. Vytvoř ho s `umask 077` v editoru. Klíč nepiš do příkazového řádku, protokolů ani repozitáře. Skript upřednostní `--key-file`, potom `JOIN_API_KEY` a nakonec konfiguraci `mcp-server-join`. S curl se URL předává standardním vstupem. U záložního `uclient-fetch` a wget může být URL s klíčem viditelná v seznamu procesů. Na sdíleném systému používej curl.
+
+**Router s OpenWrt.** Přes SSH ověř `iw dev` a `iw dev <rozhraní> station dump`. Potřebuješ `iw`, curl nebo `uclient-fetch` s TLS, kořenové certifikáty a správný čas. Zkopíruj `collect/ozvena-collect.sh` do `/usr/libexec/ozvena-collect.sh` a `deploy/ozvena.init` do `/etc/init.d/ozvena`. Do `/etc/ozvena-aliases` zapiš na každý řádek MAC a přezdívku, například `aa:bb:cc:dd:ee:02 telefon1`. Zohledni privátní MAC telefonu pro danou síť. Soubor zajistí, že se odešlou jen uvedené stanice.
 
 ```sh
-echo 'tvuj-join-api-klic' > /etc/ozvena-join-key && chmod 600 /etc/ozvena-join-key
-printf 'aa:bb:cc:dd:ee:02 pixel\n' > /etc/ozvena-aliases     # jen tvoje zařízení, pod čitelným jménem
-sh ozvena-collect.sh --source iw --src openwrt --aliases /etc/ozvena-aliases \
-   --key-file /etc/ozvena-join-key --device "T Tablet 2"
+chmod 600 /etc/ozvena-join-key /etc/ozvena-aliases
+router_batch() {
+  sh /usr/libexec/ozvena-collect.sh --source iw --src openwrt \
+    --aliases /etc/ozvena-aliases --key-file /etc/ozvena-join-key \
+    --device "T Tablet 2" --every 1 --batch 10 --count 1 "$@"
+}
+router_batch --dry-run
+router_batch
 ```
 
-Na telefonu v Termuxu s Termux:API: `sh ozvena-collect.sh --source termux --src pixel --device "T Tablet 2"`. API klíč se vezme z `JOIN_API_KEY` nebo ze souboru, který uloží `npx -y mcp-server-join setup`. Přes adb nebo s rootem: `DUMPSYS="adb shell dumpsys" sh ozvena-collect.sh --source dumpsys …`.
+**Telefon s Androidem.** Nainstaluj aplikaci Termux:API, povol vyžadovaná oprávnění k poloze a blízkým zařízením a ověř připojení k Wi-Fi. Pro každý telefon nastav jiné `--src`. Soubor s klíčem ulož do `~/.config/ozvena/join-key`.
 
-Výchozí nastavení je jedno měření za sekundu a jeden push Join každých 10 s (`--every`, `--batch`). Častější pushe Join omezuje a vybíjejí baterii tabletu. Data proto přicházejí po dávkách se zpožděním několika sekund. Graf u živých dat končí posledním měřením a karta vypíše, jak je měření staré. Volba `--dry-run` jen vypíše zprávy a nic neposílá. Klíč se nikdy nevypisuje.
+```sh
+pkg install termux-api curl termux-services
+termux-wifi-connectioninfo
+phone_batch() {
+  sh collect/ozvena-collect.sh --source termux --src telefon1 \
+    --key-file "$HOME/.config/ozvena/join-key" --device "T Tablet 2" \
+    --every 1 --batch 10 --count 1 "$@"
+}
+phone_batch --dry-run
+phone_batch
+```
 
-### 4. V brýlích
+Pokud nemáš Termux:API, na počítači s autorizovaným ADB zkus `DUMPSYS="adb shell dumpsys" sh collect/ozvena-collect.sh --source dumpsys --src telefon1 --dry-run --count 1`. Ověř údaj proti aktuálnímu spojení. Formát výpisu se liší podle Androidu.
 
-V PICO Browseru otevři `https://<IP tabletu>:8791/` a jednou potvrď varování k vlastnímu certifikátu. Pak se v záhlaví objeví **Živě** a ve VR panelu tlačítka **Živě** a **Další zdroj**. Když Ozvěna běží jinde přes HTTPS, přidej `?relay=https://<relé>`. Relé povoluje CORS pro stream i stav. Jestli PICO Browser povolí WebXR i na stránce s ručně potvrzeným certifikátem, je potřeba ověřit na brýlích. Když ne, použij relé za proxy s platným certifikátem, třeba `tailscale serve`.
+`--dry-run` nic neodesílá. `--count 1` skončí chybou při chybějícím měření i odmítnutí Joinem. Zpráva `sent` potvrzuje přijetí u Join API. Doručení do Taskeru ověř čítačem relé. Výchozí interval je 1 s a jedna dávka obsahuje 10 vzorků. Při více zdrojích sleduj limity Joinu a spotřebu baterie. Některé verze OpenWrt podporují pouze celé sekundy.
+
+### 4. PICO a zkouška provozu
+
+Na stejné síti otevři v PICO Browseru `https://<IP tabletu>:8791/`. U vlastního certifikátu ověř otisk proti `openssl x509 -in ~/.config/ozvena/relay-cert.pem -noout -fingerprint -sha256` na tabletu. Zvol **Živě**, pak **Spustit VR**. Zkontroluj oběma ovladači **Další zdroj**, názvy zařízení, dBm, stáří a návrat přes **Laboratoř**. Robot a plocha stále ukazují model.
+
+Pokud PICO po přijetí certifikátu nepovolí zabezpečený kontext nebo WebXR, použij v LAN reverzní proxy s certifikátem důvěryhodným pro PICO. Nasměruj její DNS jméno na místní IP proxy, předej celý web včetně `/ozvena/stream` na HTTPS tabletu, důvěřuj jeho konkrétnímu certifikátu a vypni ukládání SSE do vyrovnávací paměti. Web i stream otevři pod stejným jménem. Alternativní statické nasazení podporuje `?relay=https://<relé>`.
+
+Při výpadku sleduj stáří posledního vzorku. Po 30 s se má ukázat **Neaktuální** a zmizet odhad pohybu. Po obnovení stránky se vzorky nesmějí omladit. Relé posílá čas příjmu `rt` a odeslání `st` v ms, přehrává jen posledních 60 s. Rozdíl hodin zdroje a relé omezuje odhad zpoždění před přijetím na 0 až 30 s. Graf končí posledním vzorkem.
+
+### 5. Provoz po restartu
+
+Po jednorázových kontrolách ukonči ruční procesy. Na Androidu otevři alespoň jednou Termux:Boot a po instalaci `termux-services` znovu spusť Termux. Ponech složku projektu na místě. Instalátor vytvoří službu runit a spouštěč `~/.termux/boot/ozvena-services` s wake lockem. Ten zvyšuje spotřebu baterie.
+
+| Zařízení | Aktivace | Kontrola | Vypnutí |
+|---|---|---|---|
+| Tablet | `sh deploy/termux-service.sh relay` | `sv status ozvena-relay` | `sv-disable ozvena-relay` |
+| Telefon | `sh deploy/termux-service.sh phone telefon1` | `sv status ozvena-phone` | `sv-disable ozvena-phone` |
+| OpenWrt | `chmod 755 /etc/init.d/ozvena && /etc/init.d/ozvena enable && /etc/init.d/ozvena start` | `logread -e ozvena` | `/etc/init.d/ozvena stop && /etc/init.d/ozvena disable` |
+
+Při úplném vypnutí služeb v Termuxu odstraň také jejich spouštěč `ozvena-services` a uvolni wake lock příkazem `termux-wake-unlock`. Po restartu zařízení zkontroluj služby a spusť na tabletu následující zkoušku s názvy všech skutečných zdrojů.
+
+```sh
+node relay/check-live.mjs 1800 openwrt telefon1
+```
+
+Zhasni displej tabletu. Kontrola čte SSE přes ověřené HTTPS, vynechá historii a po 30 minutách vypíše počty dávek a nejdelší prodlevy. Návratový kód 0 vyžaduje nová RSSI od všech zadaných zdrojů, nepřerušené spojení a prodlevy kratší než 30 s. Při nastavování můžeš použít 30 místo 1800.
 
 ## Vývoj a kontrola
 
@@ -101,6 +181,12 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory dist
 Na stejném počítači otevři [lokální náhled](http://127.0.0.1:8080/). Pro přístup z brýlí použij statický web s HTTPS a kořenem v `dist`. Není potřeba kompilace, síťové CDN ani přístupové klíče.
 
 Testy ověřují mapu signálu, historii sondy, herní logiku, projekci popisků a ovládací panel včetně simulované polohy hlavy a ovladače. `live.test.cjs` navíc ověřuje formát živých dat, relé (token, limity, SSE, statické soubory), sběrný skript proti napodobenému `iw`, Termux:API a Join API a úlohu Taskeru. Potřebuje `python3` a `sh`. Na cílovém zařízení ověř vstup do VR, oba ovladače, umístění sondy na mapě, přemístění scény, výzvu a opakovaný návrat do VR.
+
+### Stav ověření
+
+- V Linuxu prošly testy s Node.js 24.22.3 a Pythonem 3.12.14. V Chromiu 156 prošel přenos dvou zdrojů přes místní náhradu Join API, JavaScriptlet ve VM, Toybox nc 0.8.9, relé s HTTPS a SSE. Po obnovení stránky zůstalo měření staré 41 s označené jako neaktuální.
+- Pro sběr byly použity BusyBox a uclient-fetch z obrazu OpenWrt 24.10.5 x86-64 se simulovaným `iw`. Ověřeno také pod dashem. Linuxový runit po ukončení procesu znovu spustil relé. Kontrola SSE prošla krátkou zkouškou.
+- Na skutečném vybavení zbývá ověřit proměnnou Joinu, Tasker, živé RSSI, WebXR a důvěru certifikátu v PICO, automatický start po restartu a 30 minut provozu se zhasnutým displejem.
 
 ## Soubory a licence
 

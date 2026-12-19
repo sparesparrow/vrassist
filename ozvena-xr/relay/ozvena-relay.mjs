@@ -57,18 +57,23 @@ export function createRelay({ dist = path.join(HERE, '..', 'dist'), token, now =
   const clients = new Set()
   let recent = [], received = 0, rejected = 0
 
-  function broadcast(msg) {
-    const line = `event: m\ndata: ${JSON.stringify(msg)}\n\n`
-    for (const res of clients) res.write(line)
+  function event(msg, sent) {
+    // Both timestamps come from this clock, including after a reconnect.
+    return `event: m\ndata: ${JSON.stringify({ ...msg, st: sent })}\n\n`
+  }
+
+  function prune(time) {
+    recent = recent.filter(m => m.rt > time - KEEP_MS)
   }
 
   function ingest(text) {
     const msg = Live.validate(String(text).trim())
     msg.rt = now()
+    prune(msg.rt)
     recent.push(msg)
-    recent = recent.filter(m => m.rt > msg.rt - KEEP_MS)
     received++
-    broadcast(msg)
+    const line = event(msg, msg.rt)
+    for (const res of clients) res.write(line)
     return msg
   }
 
@@ -105,8 +110,8 @@ export function createRelay({ dist = path.join(HERE, '..', 'dist'), token, now =
 
   function handler({ ingestOnly = false } = {}) {
     return async (req, res) => {
-      const url = new URL(req.url, 'http://relay')
       try {
+        const url = new URL(req.url, 'http://relay')
         if (url.pathname === '/ozvena/ingest') {
           if (req.method === 'OPTIONS') return send(res, 204, '')
           if (req.method !== 'POST') return send(res, 405, { error: 'POST only' })
@@ -119,13 +124,17 @@ export function createRelay({ dist = path.join(HERE, '..', 'dist'), token, now =
         }
         if (ingestOnly) return send(res, 404, { error: 'ingest only' })
         if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' })
-        if (url.pathname === '/ozvena/status')
+        if (url.pathname === '/ozvena/status') {
+          prune(now())
           return send(res, 200, { ozvena: 1, pages: clients.size, received, rejected, last: recent.at(-1)?.rt ?? null })
+        }
         if (url.pathname === '/ozvena/stream') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive',
             'Access-Control-Allow-Origin': '*', 'X-Accel-Buffering': 'no' })
           res.write('retry: 3000\n\n')
-          for (const m of recent) res.write(`event: m\ndata: ${JSON.stringify(m)}\n\n`)
+          const sent = now()
+          prune(sent)
+          for (const m of recent) res.write(event(m, sent))
           clients.add(res)
           req.on('close', () => clients.delete(res))
           return

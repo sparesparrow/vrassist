@@ -82,9 +82,9 @@ test('the XR panel offers Živě and a source switch only when a relay is connec
 })
 
 // ------------------------------------------------------------------------------------- relay
-async function startRelay(t) {
+async function startRelay(t, now = () => 5000) {
   const { createRelay } = await import('./relay/ozvena-relay.mjs')
-  const relay = createRelay({ token: 'test-token-0123456789', now: () => 5000 })
+  const relay = createRelay({ token: 'test-token-0123456789', now })
   const pub = http.createServer(relay.handler()), ing = http.createServer(relay.handler({ ingestOnly: true }))
   await Promise.all([pub, ing].map(s => new Promise(r => s.listen(0, '127.0.0.1', r))))
   t.after(() => { relay.close(); pub.close(); ing.close() })
@@ -168,11 +168,17 @@ test('the collector reads Termux RSSI and sends it through the Join API without 
 })
 
 // ------------------------------------------------------------------------------------ Tasker
-test('the Tasker task finds the Join command text and posts it to the local relay through a file', () => {
-  const xml = execFileSync('python3', ['tasker/build-ozvena-relay.py', '--dry-run'], { encoding: 'utf8' })
-  assert.match(xml, /<nme>OZ Relay<\/nme>/)
-  const js = xml.match(/<Str sr="arg0" ve="3">([\s\S]*?)<\/Str>/)[1]
+function tasker(...options) {
+  const xml = execFileSync('python3', ['tasker/build-ozvena-relay.py', '--dry-run', ...options], { encoding: 'utf8' })
+  const calibration = options.includes('--calibrate')
+  const id = calibration ? 9302 : 9301
+  assert.ok(xml.includes('<nme>' + (calibration ? 'OZ Calibrate' : 'OZ Relay') + '</nme>'))
+  assert.ok(xml.includes('<tids>' + id + '</tids>') && xml.includes('<id>' + id + '</id>'))
+  return xml.match(/<Str sr="arg0" ve="3">([\s\S]*?)<\/Str>/)[1]
     .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+}
+test('the Tasker task finds the Join command text and posts it to the local relay through a file', () => {
+  const js = tasker()
   const payload = JSON.stringify(msg())
   const calls = { shell: [], files: {} }
   vm.runInContext(js, vm.createContext({
@@ -185,4 +191,172 @@ test('the Tasker task finds the Join command text and posts it to the local rela
   assert.match(calls.shell[0], /POST \/ozvena\/ingest HTTP\/1\.0\\r\\nX-Token: DRY-RUN-TOKEN-0123456789/)
   assert.match(calls.shell[0], /nc -q 3 127\.0\.0\.1 8792$/)
   assert.ok(!calls.shell[0].includes('"src"'), 'the reading never appears on the shell command line')
+})
+
+test('replay keeps the sample age on skewed browsers and never duplicates samples', () => {
+  const store = Live.fresh()
+  const first = Live.validate(msg({ rt: 101000, st: 101000, rssi: { pixel: [-50, -60, -55, -52] } }))
+  const [key] = Live.ingest(store, first, 900000)
+  assert.ok(Live.summary(store, key, 928999).motion)
+  assert.equal(Live.summary(store, key, 929000).stale, true)
+  const replay = Live.validate({ ...first, st: 141000 })
+  Live.ingest(store, replay, 940123)
+  assert.equal(store.links[key].pts.length, 4)
+  assert.equal(Live.summary(store, key, 940123).age, 41.123)
+  const fresh = Live.fresh()
+  Live.ingest(fresh, replay, 555000)
+  const old = Live.summary(fresh, key, 555000)
+  assert.equal(old.age, 41)
+  assert.equal(old.motion, null)
+  Live.ingest(fresh, Live.validate(msg({ t: 142000, rt: 142000, st: 142000 })), 556000)
+  assert.equal(Live.summary(fresh, key, 556000).stale, false)
+})
+
+test('SSE includes relay send time and expires silent sources before replay', async t => {
+  let time = 100000
+  const { pub, ing } = await startRelay(t, () => time)
+  await post(ing, JSON.stringify(msg({ st: 999999, rt: 999999 })))
+  async function connect() {
+    const ctl = new AbortController()
+    const r = await fetch(pub + '/ozvena/stream', { signal: ctl.signal })
+    const reader = r.body.getReader(), dec = new TextDecoder()
+    let text = ''
+    return async () => {
+      while (!text.includes('event: m')) text += dec.decode((await reader.read()).value)
+      while (!text.endsWith('\n\n')) text += dec.decode((await reader.read()).value)
+      ctl.abort()
+      return JSON.parse(text.match(/^data: (.*)$/m)[1])
+    }
+  }
+  time += 40000
+  const replay = await (await connect())()
+  assert.equal(replay.rt, 100000)
+  assert.equal(replay.st, 140000)
+  time += 20000
+  const next = await connect()
+  assert.equal((await fetch(pub + '/ozvena/status').then(r => r.json())).last, null)
+  await post(ing, JSON.stringify(msg({ t: time, src: 'phone' })))
+  assert.equal((await next()).src, 'phone')
+})
+
+test('Tasker calibration reports only names and formats, including a custom local', () => {
+  const code = tasker('--calibrate', '--variable', '%join_custom')
+  assert.doesNotMatch(code, /DRY-RUN|shell\(|writeFile\(/)
+  const notices = []
+  vm.runInNewContext(code, {
+    local: name => ({ join_custom: '{"src":"private"}', evtprm1: 'ozvena=:={"private":1}' })[name],
+    flash: s => notices.push(s)
+  })
+  assert.match(notices[0], /%join_custom \(JSON\)/)
+  assert.match(notices[0], /%evtprm1 \(příkaz\)/)
+  assert.doesNotMatch(notices[0], /private/)
+})
+
+test('Tasker accepts bare JSON only for a configured variable and isolates simultaneous files', () => {
+  const files = [], notices = []
+  function send(code, data, status = 202) {
+    vm.runInNewContext(code, {
+      local: name => name === 'jtext' ? data : undefined,
+      writeFile: (path, body) => files.push({ path, body }),
+      shell: () => 'HTTP/1.1 ' + status, flash: s => notices.push(s)
+    })
+  }
+  const code = tasker('--variable', 'jtext'), data = JSON.stringify(msg())
+  send(tasker(), data)
+  send(code, 'another=:=' + data)
+  send(code, 'ozvena=:={private}')
+  assert.equal(files.length, 0)
+  assert.equal(notices.length, 3)
+  send(code, data)
+  send(code, 'ozvena=:=' + data, 401)
+  assert.equal(files.length, 2)
+  assert.notEqual(files[0].path, files[1].path)
+  assert.equal(files[1].body, data)
+  assert.match(notices.at(-1), /401/)
+  assert.doesNotMatch(notices.join(' '), /private|DRY-RUN|pixel/)
+})
+
+test('collector reports missing RSSI and rejected Join pushes to one-shot callers', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const env = { ...process.env, PATH: dir + ':' + process.env.PATH, JOIN_API_KEY: 'secret' }
+  const run = (...args) => require('node:child_process').spawnSync('sh',
+    [collector, '--batch', '1', '--count', '1', ...args], { env, encoding: 'utf8' })
+  fs.writeFileSync(path.join(dir, 'termux-wifi-connectioninfo'), '#!/bin/sh\necho \'{"rssi":-127}\'\n', { mode: 0o755 })
+  const invalid = run('--dry-run', '--source', 'termux')
+  assert.equal(invalid.status, 1)
+  assert.match(invalid.stderr, /Termux:API.*permissions/)
+  assert.equal(invalid.stdout, '')
+  stubIw(dir)
+  fs.writeFileSync(path.join(dir, 'curl'), '#!/bin/sh\ncat >/dev/null\necho \'{"success":false}\'\n', { mode: 0o755 })
+  const rejected = run('--source', 'iw', '--device', 'T Tablet 2')
+  assert.equal(rejected.status, 1)
+  assert.match(rejected.stderr, /Join push failed/)
+  assert.doesNotMatch(rejected.stderr, /secret/)
+})
+
+test('renderer waits for data, freezes the live graph, and hides stale motion in VR', () => {
+  const L = lab(), state = L.fresh(), store = Live.fresh()
+  let now = 100000
+  const texts = [], dots = [], elems = {}
+  const ctx = new Proxy({
+    fillText: s => texts.push(s), lineTo: (x, y) => dots.push([x, y]),
+    createLinearGradient: () => ({ addColorStop() {} })
+  }, { get: (o, k) => o[k] || (() => {}) })
+  const env = vm.createContext({ Lab: L, Live, state, store, Date: { now: () => now },
+    $: selector => elems[selector] ??= { dataset: {} }, plot: { getContext: () => ctx, width: 200, height: 100 } })
+  const js = fs.readFileSync('dist/app.js', 'utf8')
+  vm.runInContext(js.slice(js.indexOf('const live='), js.indexOf('const actionLabel')) +
+    js.slice(js.indexOf('function graph'), js.indexOf('function resize')) +
+    fs.readFileSync('dist/xr.js', 'utf8').split('// Session lifecycle')[0], env)
+  L.act(state, 'live')
+  vm.runInContext("live.store=store;live.state='open'", env)
+  env.meters()
+  env.paintPanel(ctx, state, [])
+  assert.equal(elems['#percent'].textContent, '—')
+  assert.ok(texts.includes('Čekám na data') && !texts.includes('0 %'))
+  Live.ingest(store, Live.validate(msg({ rssi: { pixel: [-60, -52, -56, -55] } })), now)
+  vm.runInContext('live.key=store.order[0];feedLive()', env)
+  dots.length = 0
+  texts.length = 0
+  env.paintPanel(ctx, state, [])
+  assert.ok(texts.includes('router / pixel') && texts.some(s => s.includes('-55 dBm')))
+  assert.ok(texts.some(s => s.includes('Pohyb')))
+  const before = dots.splice(0)
+  now += 31000
+  L.tick(state, 31)
+  texts.length = 0
+  env.paintPanel(ctx, state, [])
+  assert.deepEqual(dots, before)
+  assert.ok(texts.includes('Neaktuální') && !texts.some(s => s.includes('Pohyb')))
+  env.meters()
+  assert.equal(elems['#badge'].textContent, 'Neaktuální')
+})
+
+test('integer-only sleep rejects fractional sampling before any push', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  stubIw(dir)
+  fs.writeFileSync(path.join(dir, 'sleep'), '#!/bin/sh\ncase $1 in *.*) exit 1 ;; esac\n', { mode: 0o755 })
+  const run = every => require('node:child_process').spawnSync('sh',
+    [collector, '--source', 'iw', '--every', every, '--dry-run', '--batch', '2', '--count', '1'],
+    { env: { ...process.env, PATH: dir + ':' + process.env.PATH }, encoding: 'utf8' })
+  const bad = run('0.5')
+  assert.equal(bad.status, 1)
+  assert.equal(bad.stdout, '')
+  assert.match(bad.stderr, /whole seconds/)
+  assert.equal(Live.validate(run('1.0').stdout).dt, 1000)
+})
+
+test('Tasker calibration export needs no token and cannot overwrite a project', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'test.prj.xml')
+  const args = ['tasker/build-ozvena-relay.py', '--token-file', path.join(dir, 'missing'), '--calibrate', file]
+  execFileSync('python3', args)
+  const xml = fs.readFileSync(file, 'utf8')
+  assert.match(xml, /OZ Calibrate/)
+  assert.doesNotMatch(xml, /X-Token|DRY-RUN/)
+  assert.throws(() => execFileSync('python3', args, { stdio: 'pipe' }))
+  assert.equal(fs.readFileSync(file, 'utf8'), xml)
 })
