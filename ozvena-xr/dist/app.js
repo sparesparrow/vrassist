@@ -45,6 +45,28 @@ function message(s){
  if(s.reveal)return (s.zone===s.target?'Správně! ':'Tentokrát vedle. ')+'Robot je v zóně '+letter(s.target)+'.'
  return 'Přepínej zóny A, B a C. Tam, kde je odezva nejsilnější, se skrývá robot. Potvrď svůj tip.'
 }
+// Live readings (live.js). live.store stays null until a relay is found, and the lab works as before.
+const live={store:null,key:null,state:'off'}
+function liveName(){return live.store&&live.key?live.store.links[live.key].name:''}
+function liveDetails(){
+ const sum=live.key&&Live.summary(live.store,live.key,Date.now())
+ if(!sum)return {source:'Čekám na data',status:live.state==='open'?'Relé připojeno · čekám na Join':'Připojuji se k relé…'}
+ const age=sum.age<2?'právě teď':'před '+Math.round(sum.age)+' s'
+ const signal=sum.rssi===null?'':sum.rssi+' dBm · '
+ const movement=sum.motion?'Pohyb: '+(sum.motion.score>=.5?'ano':sum.motion.score>=.2?'možná':'ne')+(sum.motion.from==='rssi'?' (odhad z RSSI)':' (CSI)'):''
+ const status=[sum.stale?'Neaktuální':movement,live.state!=='open'?'Relé odpojeno':''].filter(Boolean).join(' · ')
+ return {source:sum.src+' / '+sum.name,reading:signal+age,status,stale:sum.stale}
+}
+function feedLive(){
+ const link=live.store?.links[live.key]
+ if(!state.live)return
+ // Rebuild from the complete window so a replay cannot extend the graph.
+ state.feed=[];state.motion=null
+ if(!link?.pts.length)return
+ const newest=link.pts[link.pts.length-1].at
+ const pts=link.pts.filter(p=>p.at>newest-10000).map(p=>({age:(newest-p.at)/1000,v:Live.value(p)}))
+ Lab.feed(state,pts,Live.motion(link,newest)?.score??null)
+}
 const actionLabel=s=>s.done?'Hrát znovu':s.reveal?(s.round===5?'Výsledek':'Další kolo'):'Potvrdit zónu '+letter(s.zone)
 const actionKey=s=>s.done?'game':s.reveal?'next':'guess'
 function sync(){
@@ -54,13 +76,20 @@ function sync(){
  $('#viewhint').hidden=s.map&&!s.game
  $('#follow').hidden=s.game||!s.probe
  $('#timebar').hidden=$('#settings').hidden=s.game;$('#challenge').hidden=!s.game
- $('#flag').textContent=s.game?'Výzva • simulace':'Simulace Wi-Fi'
- $('#title').textContent=s.game?'Najdi robota':'Signál za zdí'
- $('#subtitle').textContent=s.game?'Prozkoumej tři zóny za zdí pomocí Wi-Fi.':s.map?'Klepnutím do mapy umístíš sondu. Tažením otočíš scénu.':'Změň materiál zdi a sleduj, jak vlny za ní slábnou.'
+ $('#flag').textContent=s.game?'Výzva • simulace':s.live?'Živá data přes Join':'Simulace Wi-Fi'
+ $('#title').textContent=s.game?'Najdi robota':s.live?'Signál ze sítě':'Signál za zdí'
+ $('#subtitle').textContent=s.game?'Prozkoumej tři zóny za zdí pomocí Wi-Fi.':s.live?'Karta ukazuje sílu signálu změřenou tvými zařízeními. Mapa a robot zůstávají simulací.':s.map?'Klepnutím do mapy umístíš sondu. Tažením otočíš scénu.':'Změň materiál zdi a sleduj, jak vlny za ní slábnou.'
  $('#round').textContent=s.done?'Konec hry':'Kolo '+s.round+' / 5';$('#score').textContent='Body: '+s.score
  $('#msg').textContent=message(s);$('#guess').textContent=actionLabel(s)
  $('.zones').hidden=s.done;$$('.zones button').forEach(el=>el.disabled=s.reveal)
- $('#measure').textContent=s.game?'Odezva zóny '+letter(s.zone):s.probe?'Signál u sondy':'Signál u robota'
+ $('#livebtn').hidden=!live.store
+ $('#liveinfo').hidden=!s.live||s.game||!!s.probe
+ const measured=s.live&&!s.game&&!s.probe
+ $('.ticks span:last-child').textContent=measured?'Poslední vzorek':'Teď'
+ plot.setAttribute('aria-label',measured?'Posledních šest sekund měření':'Průběh simulovaného signálu za posledních šest sekund')
+ $('#nextlink').hidden=!live.store||live.store.order.length<2
+ $('#nextlink').textContent='Další zdroj'
+ $('#measure').textContent=s.game?'Odezva zóny '+letter(s.zone):s.probe?'Signál u sondy':s.live?'Živě · '+(liveName()||'čekám na data'):'Signál u robota'
  $('#rx span').textContent=s.game?('Zóna '+letter(s.reveal?s.target:s.zone)):'Robot'
  $('#cm').value=s.cm;$('#cm').style.setProperty('--pct',s.cm*2+'%')
  $('#thick').textContent=s.cm?s.cm+' cm':'Bez zdi'
@@ -68,13 +97,17 @@ function sync(){
  $('#play').innerHTML=svg(s.paused?'play':'pause')
  $('#play').title=s.paused?'Pokračovat':'Pozastavit';$('#play').setAttribute('aria-label',$('#play').title)
  meters()
- const chosen=[s.map?'map':'waves',s.game?'game':'lab','band'+s.band,'mat'+s.mat,'zone'+s.zone]
+ const chosen=[s.map?'map':'waves',s.game?'game':s.live?'live':'lab','band'+s.band,'mat'+s.mat,'zone'+s.zone]
  $$('nav button,.select button,#layers button').forEach(el=>el.setAttribute('aria-pressed',String(chosen.includes(el.dataset.do))))
 }
 function act(a){
  if(a==='home'||a==='reset')Object.assign(view,initial)
  if(a==='plus'||a==='minus')view.zoom=Math.max(.65,Math.min(1.75,view.zoom+(a==='plus'?.11:-.11)))
+ if(a==='nextlink'&&live.store?.order.length){
+   const o=live.store.order;live.key=o[(o.indexOf(live.key)+1)%o.length];state.feed=[]
+ }
  Lab.act(state,a)
+ if(a==='live'||a==='nextlink')feedLive()
  sync()
  ping(a==='guess'?(state.target===state.zone?990:210):typeof a==='object'?280+Lab.signal(state)*6:a.startsWith('zone')?250+Lab.signal(state)*7:535)
 }
@@ -92,7 +125,7 @@ $('#audio').onclick=()=>{
 function info(title,html){
  $('#dTitle').textContent=title;$('#details').innerHTML=html;$('#dialog').showModal()
 }
-$('#help').onclick=()=>info('Jak hrát', '<p><b>Mapa signálu.</b> U vysílače bývá signál nejsilnější. Barvy odpovídají stupnici od 0 do 100 %. Bílé kruhy ukazují, kudy se vlny šíří. V režimu Vlny uvidíš spojení s robotem.</p><p><b>Sonda.</b> Klepni na podlahu nebo na ni ve VR namiř a stiskni spoušť. Sonda měří na pevném místě. Přepni frekvenci a porovnej výsledek. Zpět k robotovi obnoví sledování pohybu. Po výběru scény můžeš sondu posouvat také klávesami W, A, S, D a zrušit klávesou R.</p><p><b>Laboratoř.</b> Porovnej dřevo, cihlu a beton. Nastav 0 cm pro pokus bez zdi. Pozastavením zastavíš robota i čas grafu, takže můžeš měnit vždy jen jeden parametr.</p><p><b>Výzva.</b> Vyber zóny A, B a C a porovnej odezvu. Za každý správný tip získáš bod. Hraje se pět kol.</p><p><b>Ovládání.</b> Tažením otáčíš model, tlačítky + a − měníš velikost. Ve VR namiř paprsek ovladače na panel a stiskni spoušť.</p><p><b>Co znamenají procenta?</b> Jde o výukový model. Graf ukazuje šest sekund simulace. U pevné sondy uvidíš i změny po přepnutí frekvence nebo úpravě zdi. Aplikace nepřijímá skutečná Wi-Fi data ani nesleduje lidi.</p>')
+$('#help').onclick=()=>info('Jak hrát', '<p><b>Mapa signálu.</b> U vysílače bývá signál nejsilnější. Barvy odpovídají stupnici od 0 do 100 %. Bílé kruhy ukazují, kudy se vlny šíří. V režimu Vlny uvidíš spojení s robotem.</p><p><b>Sonda.</b> Klepni na podlahu nebo na ni ve VR namiř a stiskni spoušť. Sonda měří na pevném místě. Přepni frekvenci a porovnej výsledek. Zpět k robotovi obnoví sledování pohybu. Po výběru scény můžeš sondu posouvat také klávesami W, A, S, D a zrušit klávesou R.</p><p><b>Laboratoř.</b> Porovnej dřevo, cihlu a beton. Nastav 0 cm pro pokus bez zdi. Pozastavením zastavíš robota i čas grafu, takže můžeš měnit vždy jen jeden parametr.</p><p><b>Výzva.</b> Vyber zóny A, B a C a porovnej odezvu. Za každý správný tip získáš bod. Hraje se pět kol.</p><p><b>Ovládání.</b> Tažením otáčíš model, tlačítky + a − měníš velikost. Ve VR namiř paprsek ovladače na panel a stiskni spoušť.</p><p><b>Co znamenají procenta?</b> Jde o výukový model. Graf ukazuje šest sekund simulace. U pevné sondy uvidíš i změny po přepnutí frekvence nebo úpravě zdi. Aplikace sama Wi-Fi neměří ani nesleduje lidi.</p><p><b>Živě.</b> Když stránku servíruje relé Ozvěny, objeví se tlačítko Živě. Karta pak ukazuje sílu signálu, kterou změřil tvůj router nebo telefon a poslal ji přes Join. Pohyb se odhaduje z kolísání signálu (RSSI), nebo ho dodá zařízení s CSI. Mapa, zeď a robot zůstávají simulací.</p>')
 $('#close').onclick=$('#ok').onclick=()=>$('#dialog').close()
 $('#ramp').style.background='linear-gradient(to right,'+Lab.colors.join(',')+')'
 let drag=null
@@ -125,20 +158,26 @@ vp.onkeydown=e=>{
  if(a==='Home')act('home');if(a==='+')act('plus');if(a==='-')act('minus')
  if(a===' '&&!state.game)act('pause')
 }
-function graph(c,w,h,s){
- c.clearRect(0,0,w,h);c.lineWidth=1;c.strokeStyle='#d5dfed';c.setLineDash([4,4])
+function graph(c,w,h,s,background){
+ if(background){c.fillStyle=background;c.fillRect(0,0,w,h)}
+ else c.clearRect(0,0,w,h)
+ c.lineWidth=1;c.strokeStyle='#d5dfed';c.setLineDash([4,4])
  for(let i=0;i<4;i++){const y=6+(h-9)*i/3;c.beginPath();c.moveTo(0,y);c.lineTo(w,y);c.stroke()}
  c.setLineDash([])
+ const measured=s.live&&!s.game&&!s.probe
+ if(measured&&!s.feed.length)return
+ const until=measured?s.feed[s.feed.length-1].t:s.t
+ const first=measured?Math.max(0,Math.ceil(150*(1-(until-s.feed[0].t)/6))):0
  const grad=c.createLinearGradient(0,0,0,h);grad.addColorStop(0,'#2d6dff52');grad.addColorStop(1,'#2d6dff04')
  c.beginPath()
  let end=0
- for(let i=0;i<=150;i++){
-   const x=(w-7)*i/150,t=s.t-6*(150-i)/150
+ for(let i=first;i<=150;i++){
+   const x=(w-7)*i/150,t=until-6*(150-i)/150
    end=h-4-(h-12)*Lab.signal(s,t)/100
    c.lineTo(x,end)
  }
  c.strokeStyle='#265fff';c.lineJoin='round';c.lineWidth=2.4;c.stroke()
- c.lineTo(w-7,h);c.lineTo(0,h);c.fillStyle=grad;c.fill()
+ c.lineTo(w-7,h);c.lineTo((w-7)*first/150,h);c.fillStyle=grad;c.fill()
  c.beginPath();c.arc(w-7,end,4.7,0,2*Math.PI);c.fillStyle='#265fff';c.fill();c.lineWidth=1.6;c.strokeStyle='white';c.stroke()
 }
 function meters(){
@@ -147,8 +186,16 @@ function meters(){
    const p=Lab.robot(state)
    $('#rx span').textContent='Robot · '+Math.round(Lab.field(state,p.x,p.z))+' %'
  }
- $('#percent').textContent=n
+ const details=state.live&&!state.probe&&!state.game?liveDetails():null
+ const waiting=details&&!details.reading
+ $('#percent').textContent=waiting?'—':n
+ $('#level span').hidden=!!waiting
+ if(details){
+   const text=[details.source,details.reading,details.status].filter(Boolean).join(' · ')
+   if($('#livetext').textContent!==text)$('#livetext').textContent=text
+ }
  b.textContent=n<34?'Slabá':n<68?'Střední':'Silná';b.dataset.state=n<34?'low':n<68?'mid':'high'
+ if(waiting||details?.stale){b.textContent=waiting?'Čekám':'Neaktuální';b.dataset.state='mid'}
  const c=plot.getContext('2d');c.setTransform(2,0,0,2,0,0);graph(c,plot.width/2,plot.height/2,state)
 }
 function resize(){
@@ -177,4 +224,25 @@ function animate(now){
  }
  if(now-lastGraph>62){meters();lastGraph=now}
 }
+// Relay discovery: ?relay=https://host:port, or the page's own origin when the relay serves it.
+async function startLive(){
+ const param=new URLSearchParams(location.search).get('relay')
+ let base=''
+ if(param){
+   try{const u=new URL(param);if(u.protocol!=='https:'&&u.protocol!=='http:')return;base=u.origin}catch{return}
+ }
+ try{
+   const r=await fetch(base+'/ozvena/status',{cache:'no-store'})
+   if(!r.ok||!(await r.json()).ozvena)return
+ }catch{return}
+ live.store=Live.fresh()
+ Live.connect(base,m=>{
+   const touched=Live.ingest(live.store,m,Date.now())
+   if(!live.key)live.key=live.store.order[0]
+   if(touched.includes(live.key))feedLive()
+   sync()
+ },st=>{live.state=st;sync()})
+ sync()
+}
 sync();resize();frameId=requestAnimationFrame(animate)
+if(location.protocol!=='file:')startLive()

@@ -125,7 +125,7 @@ test('changing zones refreshes the number and strength indicator in the same eve
  const L=lab(),state=L.fresh()
  L.act(state,'game')
  const elems={},canvas=new Proxy({createLinearGradient:()=>({addColorStop(){}})},{get:(target,key)=>target[key]||(()=>{})})
- const env=vm.createContext({Lab:L,state,$:selector=>elems[selector]??={style:{setProperty(){}},setAttribute(){},dataset:{}},$$:()=>[],plot:{getContext:()=>canvas,width:200,height:100},ping:()=>{},svg:()=>'',letter:n=>'ABC'[n]})
+ const env=vm.createContext({Lab:L,state,$:selector=>elems[selector]??={style:{setProperty(){}},setAttribute(){},dataset:{}},$$:()=>[],plot:{setAttribute(){},getContext:()=>canvas,width:200,height:100},ping:()=>{},svg:()=>'',letter:n=>'ABC'[n]})
  const js=fs.readFileSync('dist/app.js','utf8')
  vm.runInContext(js.slice(js.indexOf('function message'),js.indexOf("$$('[data-do]')"))+js.slice(js.indexOf('function graph'),js.indexOf('function resize')),env)
  env.act('zone'+((state.target+1)%3));env.act('zone'+state.target)

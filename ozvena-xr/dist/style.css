@@ -120,3 +120,11 @@ dialog{max-height:88svh;overflow:auto}
  .signal h2{font-size:18px}
 }
 @media(max-width:455px){.toolbar{flex-wrap:wrap;row-gap:12px}#legend{width:100%;order:-1;justify-content:center}#ramp{width:48vw}#layers svg{display:none}}
+/* Live readings from the relay */
+#liveinfo{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 8px;font-size:13px;color:var(--muted);line-height:1.35}
+#liveinfo[hidden]{display:none}
+#livetext{flex:1 1 160px;overflow-wrap:anywhere}
+#measure{overflow-wrap:anywhere}
+#nextlink{font-size:13px;background:#edf3ff;color:var(--blue);padding:5px 9px;border-radius:9px}
+#nextlink:hover{background:#dce7ff}
+@media(max-width:665px){#liveinfo{grid-column:span 2;grid-row:4}}

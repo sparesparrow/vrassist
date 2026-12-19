@@ -8,14 +8,15 @@
 <link rel="stylesheet" href="style.css">
 <script id="lab">
 const Lab = (()=>{
- const fresh=()=>({t:0,band:0,mat:1,cm:20,paused:false,speed:1,map:true,probe:null,history:[],game:false,score:0,round:0,zone:1,target:-1,reveal:false,done:false})
+ const fresh=()=>({t:0,band:0,mat:1,cm:20,paused:false,speed:1,map:true,probe:null,history:[],game:false,score:0,round:0,zone:1,target:-1,reveal:false,done:false,live:false,feed:[],motion:null})
  function round(s){
    s.target=Math.floor(Math.random()*3)
    s.zone=1;s.reveal=false;s.round++
  }
  function act(s,a){
    if(a==='game'&&(!s.game||s.done)){s.game=true;s.done=false;s.score=0;s.round=0;round(s)}
-   if(a==='lab'){s.game=s.done=s.reveal=false}
+   if(a==='lab'){s.game=s.done=s.reveal=s.live=false}
+   if(a==='live'&&!s.game){s.live=!s.live;s.feed=[];s.motion=null;if(s.live)s.probe=null}
    if(a==='reset')Object.assign(s,fresh())
    if(s.game){
      if(/^zone[012]$/.test(a)&&!s.reveal)s.zone=Number(a[4])
@@ -27,7 +28,7 @@ const Lab = (()=>{
    if(a==='map')s.map=true
    if(a==='waves'){s.map=false;s.probe=null}
    if(a==='follow')s.probe=null
-   if(s.map&&Array.isArray(a?.probe)&&onTable(...a.probe))s.probe=[...a.probe]
+   if(s.map&&Array.isArray(a?.probe)&&onTable(...a.probe)){s.probe=[...a.probe];s.live=false}
    if(a==='pause')s.paused=!s.paused
    if(a==='speed')s.speed=s.speed===1?2:s.speed===2?.5:1
    if(/^mat[012]$/.test(a))s.mat=Number(a[3])
@@ -42,7 +43,18 @@ const Lab = (()=>{
      if(!h.length||h[h.length-1].until<s.t)h.push({until:s.t,value:previous})
    }
  }
- function tick(s,dt){if(s.game||!s.paused)s.t+=dt*(s.game?1:s.speed)}
+ // Live readings run on the wall clock: pause and speed do not apply to them.
+ function tick(s,dt){if(s.game||s.live||!s.paused)s.t+=dt*(s.game||s.live?1:s.speed)}
+ // Measured points from Live.value(); age = seconds before the newest reading. Ten seconds are kept for the graph.
+ function feed(s,points,motion=s.motion){
+   if(!s.live)return
+   const add=points.filter(p=>Number.isFinite(p.v)&&Number.isFinite(p.age)).map(p=>({t:s.t-Math.max(0,p.age),v:Math.max(0,Math.min(100,p.v))}))
+   // A new batch replaces whatever was shown for the same span, so a late batch never interleaves.
+   if(add.length){const from=Math.min(...add.map(p=>p.t));s.feed=s.feed.filter(p=>p.t<from).concat(add)}
+   s.feed.sort((a,b)=>a.t-b.t)
+   while(s.feed.length>1&&s.feed[1].t<s.t-10)s.feed.shift()
+   s.motion=motion
+ }
  function robot(s,t=s.t){
    if(s.game&&!s.reveal)return null
    return s.game?{x:2.56,z:(s.target-1)*1.46}:{x:2.55+.58*Math.sin(t*1.03),z:1.26*Math.sin(t*.515)}
@@ -71,6 +83,11 @@ const Lab = (()=>{
      const ripple=3.1*Math.sin(t*5)+1.4*Math.cos(9*t)+1.1*Math.sin(20*t)+2*Math.sin(t*2.7)
      return Math.round([85,48,17][Math.abs(s.target-s.zone)]+ripple)
    }
+   if(s.live&&!s.probe){
+     let v=s.feed.length?s.feed[0].v:0
+     for(const p of s.feed)if(p.t<=t)v=p.v
+     return Math.round(v)
+   }
    if(s.probe){
      if(t<s.t)for(const step of s.history)if(t<step.until)return step.value
      return Math.round(field(s,...s.probe))
@@ -84,14 +101,14 @@ const Lab = (()=>{
    const t=(-depth-o[2])/d[2], u=.5+(o[0]+t*d[0])/w, v=.5-(o[1]+t*d[1]-cy)/h
    return t>0&&u>=0&&u<=1&&v>=0&&v<=1?[u,v]:null
  }
- return {fresh,act,signal,tick,robot,hit,field,colors,floorHit}
+ return {fresh,act,signal,tick,feed,robot,hit,field,colors,floorHit}
 })()
 </script>
 </head>
 <body>
 <header>
   <div class="brand"><svg viewBox="0 0 42 39" width="42" height="39" aria-hidden="true"><g fill="none" stroke="#285cf6" stroke-width="4.3" stroke-linecap="round"><path d="M4 17v6M12.5 9v21M21 3v33M29.5 9v21M38 17v6"/></g></svg>Ozvěna <span>XR</span></div>
-  <nav aria-label="Režim"><button data-do="lab" data-icon="lab">Laboratoř</button><button data-do="game" data-icon="target">Výzva</button></nav>
+  <nav aria-label="Režim"><button data-do="lab" data-icon="lab">Laboratoř</button><button data-do="game" data-icon="target">Výzva</button><button data-do="live" data-icon="signal" id="livebtn" hidden>Živě</button></nav>
   <div class="toptools">
    <button id="audio" data-icon="mute" class="icon" title="Zapnout zvuk"></button>
    <button id="help" class="icon" data-icon="help" title="Návod"></button>
@@ -133,6 +150,7 @@ const Lab = (()=>{
    <div id="badge">Střední</div></div>
    <div id="level"><strong id="percent">37</strong><span>%</span></div>
    <button id="follow" data-do="follow" data-icon="target" hidden>Zpět k robotovi</button>
+   <div id="liveinfo" hidden><span id="livetext" aria-live="polite"></span><button id="nextlink" data-do="nextlink" title="Přepnout měřené zařízení"></button></div>
    <canvas id="plot" role="img" aria-label="Průběh simulovaného signálu za posledních šest sekund"></canvas>
    <div class="row ticks"><span>−6 s</span><span>−3 s</span><span>Teď</span></div>
  </section>
@@ -163,6 +181,7 @@ const Lab = (()=>{
 <script src="rounded.js"></script>
 <script src="software.js"></script>
 <script src="scene.js"></script>
+<script src="live.js"></script>
 <script src="app.js"></script>
 <script src="xr.js"></script>
 </body></html>
