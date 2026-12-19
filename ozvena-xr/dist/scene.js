@@ -205,6 +205,71 @@ function createScene(canvas) {
  cyl(head,ink,.25,.421,-.035,.023,.264)
  ball(head,orange,.25,.565,-.035,.085)
  mergeSolid(body);mergeSolid(head)
+ // Horizontal signal slice. The chosen site is sampled by the same model as the plot.
+ top.name='signal-floor'
+ const coverage=texture(882,483,()=>{})
+ const palette=Lab.colors.map(hex=>[1,3,5].map(k=>parseInt(hex.slice(k,k+2),16)))
+ const ramp=Array.from({length:501},(_,n)=>{
+   const i=Math.min(4,Math.floor(n/100)),a=n/100-i
+   return 'rgb('+palette[i].map((v,k)=>Math.round(v+(palette[i+1][k]-v)*a)).join(',')+')'
+ })
+ let cached=''
+ function paintField(s){
+   const code=[s.cm,s.mat,s.band].join('/')
+   if(code===cached)return
+   const c=coverage.image.getContext('2d')
+   const w=882,h=483
+   for(let j=0;j<h;j+=3)for(let i=0;i<w;i+=3){
+     const n=Lab.field(s,(i+1.5-w/2)/100,(j+1.5-h/2)/100)
+     c.fillStyle=ramp[Math.round(n*5)];c.fillRect(i,j,3,3)
+   }
+   c.fillStyle='rgba(255,255,255,.25)'
+   for(let x=41;x<w;x+=50)c.fillRect(x,0,1.3,h)
+   for(let y=41;y<h;y+=50)c.fillRect(0,y,w,1.3)
+   c.strokeStyle='rgba(255,255,255,.6)';c.lineWidth=2;c.strokeRect(4,4,w-8,h-8)
+   coverage.needsUpdate=true;cached=code
+ }
+ // A single mesh for all circular wavefronts, clipped to the tabletop.
+ const steps=128,fronts=16
+ const surface=new T.BufferGeometry(),radii=new T.BufferAttribute(new Float32Array(fronts*steps*2*3),3)
+ const indices=[],dirs=Array.from({length:steps},(_,i)=>[Math.cos(tau*i/steps),Math.sin(tau*i/steps)])
+ for(let k=0;k<fronts;k++)for(let j=0;j<steps;j++){
+   const a=2*(k*steps+j),b=2*(k*steps+(j+1)%steps)
+   indices.push(a,b,b+1,b+1,a+1,a)
+ }
+ surface.setIndex(indices);surface.setAttribute('position',radii)
+ surface.setAttribute('normal',new T.BufferAttribute(new Float32Array(radii.array.length),3))
+ const ripples=mesh(root,surface,basic(0xffffff,.68))
+ ripples.frustumCulled=false
+ const marker=group(root)
+ const rim=basic(0x102549),chalk=basic(0xffffff)
+ ring(marker,rim,0,.07,0,.18,.044)
+ ring(marker,chalk,0,.085,0,.18,.026)
+ cyl(marker,rim,0,.334,0,.03,.64)
+ ball(marker,rim,0,.66,0,.113);ball(marker,chalk,0,.717,0,.079)
+ mergeSolid(marker)
+ function mapMode(s){
+   const show=s.map&&!s.game
+   if(show)paintField(s)
+   top.material.map=show?coverage:grid
+   ripples.visible=show;marker.visible=show&&!!s.probe
+   if(marker.visible)marker.position.set(s.probe[0],0,s.probe[1])
+   if(!show)return
+   const count=s.band?16:9
+   for(let k=0;k<fronts;k++){
+     if(k>=count){radii.array.fill(0,k*steps*6,(k+1)*steps*6);continue}
+     const r=(k*8/count+s.t*1.03)%8
+     for(let j=0;j<steps;j++){
+       const [dx,dz]=dirs[j],id=2*(k*steps+j)
+       const x=Math.max(-4.38,Math.min(4.38,-2.86+r*dx))
+       const z=Math.max(-2.39,Math.min(2.39,r*dz))
+       const width=(.013+Lab.field(s,x,z)*.00046)*Math.min(1,4*r)
+       radii.setXYZ(id,x,.012,z)
+       radii.setXYZ(id+1,Math.max(-4.38,Math.min(4.38,-2.86+(r+width)*dx)),.012,Math.max(-2.39,Math.min(2.39,(r+width)*dz)))
+     }
+   }
+   radii.needsUpdate=true
+ }
  // Transverse wavefronts. Their density and brightness encode the control settings.
  const waves=[]
  const waveGeo=new T.TorusGeometry(1,.018,7,72)
@@ -224,6 +289,7 @@ function createScene(canvas) {
  function update(s){
    const cm=s.game?25:s.cm,matId=s.game?1:s.mat,newKey=cm+':'+matId
    if(key!==newKey){key=newKey;buildWall(matId,cm)}
+   mapMode(s)
    const pos=Lab.robot(s)
    bot.visible=!!pos;track.visible=!s.game
    pads.forEach((pad,i)=>{
@@ -238,6 +304,10 @@ function createScene(canvas) {
      legs[0].rotation.x=step*.46;legs[1].rotation.x=-step*.46
      arms[0].rotation.x=-step*.51;arms[1].rotation.x=step*.51
    }
+   const inMap=s.map&&!s.game
+   beam.visible=beamV.visible=!inMap
+   points.forEach(p=>p.visible=!inMap)
+   if(inMap){waves.forEach(w=>w.visible=false);return}
    const end=s.game?{x:2.56,z:(s.zone-1)*1.46}:pos
    const dx=end.x+2.86,dir=Math.atan2(end.z,dx),len=Math.hypot(dx,end.z)
    beam.position.set(-2.86+dx/2,.975,end.z/2);beam.rotation.order='YXZ';beam.rotation.y=-dir;beam.scale.x=len
@@ -267,6 +337,11 @@ function createScene(canvas) {
    const p=new V(x,y,z).project(camera)
    return [(1+p.x)*width/2,(1-p.y)*height/2]
  }
+ function pick(x,y){
+   const ray=new T.Raycaster()
+   ray.setFromCamera({x,y},camera)
+   return Lab.floorHit(ray.ray.origin.toArray(),ray.ray.direction.toArray())
+ }
  function draw(s,view){
    const {angle:a,pitch:b,zoom}=view
    const ratio=width/height
@@ -280,5 +355,5 @@ function createScene(canvas) {
    else softwareDraw(scene,camera,width,height)
    return [project(-2.86,1.99,0),s.game&&!s.reveal?project(2.56,1.48,(s.zone-1)*1.46):project(bot.position.x,2.02,bot.position.z)]
  }
- return {draw,update,resize,root,scene,camera,renderer,texture,under}
+ return {draw,pick,update,resize,root,scene,camera,renderer,texture,under}
 }

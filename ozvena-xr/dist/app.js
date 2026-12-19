@@ -1,6 +1,8 @@
 'use strict';
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)]
 const symbols={
+ map:'M2 5l7-3 6 3 7-3v17l-7 3-6-3-7 3zM9 2v17M15 5v17',
+ waves:'M3 8q2-3 5-1t7 0 6 0M3 13q2-3 5-1t7 0 6 0M3 18q2-3 5-1t7 0 6 0',
  lab:'M9 3h6m-5 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M7 15h10',
  target:'M22 12a10 10 0 1 1-10-10 10 10 0 0 1 10 10M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 12h.01',
  mute:'M11 4 5 9H2v6h3l6 5zM16 9l6 6m-6 0 6-6',
@@ -47,14 +49,18 @@ const actionLabel=s=>s.done?'Hrát znovu':s.reveal?(s.round===5?'Výsledek':'Dal
 const actionKey=s=>s.done?'game':s.reveal?'next':'guess'
 function sync(){
  const s=state
+ $('#layers').hidden=s.game
+ $('#legend').hidden=!s.map||s.game
+ $('#viewhint').hidden=s.map&&!s.game
+ $('#follow').hidden=s.game||!s.probe
  $('#timebar').hidden=$('#settings').hidden=s.game;$('#challenge').hidden=!s.game
  $('#flag').textContent=s.game?'Výzva • simulace':'Simulace Wi-Fi'
  $('#title').textContent=s.game?'Najdi robota':'Signál za zdí'
- $('#subtitle').textContent=s.game?'Prozkoumej tři zóny za zdí pomocí Wi-Fi.':'Změň vlastnosti zdi a sleduj, kolik signálu projde.'
+ $('#subtitle').textContent=s.game?'Prozkoumej tři zóny za zdí pomocí Wi-Fi.':s.map?'Klepnutím do mapy umístíš sondu. Tažením otočíš scénu.':'Změň materiál zdi a sleduj, jak vlny za ní slábnou.'
  $('#round').textContent=s.done?'Konec hry':'Kolo '+s.round+' / 5';$('#score').textContent='Body: '+s.score
  $('#msg').textContent=message(s);$('#guess').textContent=actionLabel(s)
  $('.zones').hidden=s.done;$$('.zones button').forEach(el=>el.disabled=s.reveal)
- $('#measure').textContent=s.game?'Odezva zóny '+letter(s.zone):'Síla signálu'
+ $('#measure').textContent=s.game?'Odezva zóny '+letter(s.zone):s.probe?'Signál u sondy':'Signál u robota'
  $('#rx span').textContent=s.game?('Zóna '+letter(s.reveal?s.target:s.zone)):'Robot'
  $('#cm').value=s.cm;$('#cm').style.setProperty('--pct',s.cm*2+'%')
  $('#thick').textContent=s.cm?s.cm+' cm':'Bez zdi'
@@ -62,19 +68,19 @@ function sync(){
  $('#play').innerHTML=svg(s.paused?'play':'pause')
  $('#play').title=s.paused?'Pokračovat':'Pozastavit';$('#play').setAttribute('aria-label',$('#play').title)
  meters()
- const chosen=[s.game?'game':'lab','band'+s.band,'mat'+s.mat,'zone'+s.zone]
- $$('nav button,.select button').forEach(el=>el.setAttribute('aria-pressed',String(chosen.includes(el.dataset.do))))
+ const chosen=[s.map?'map':'waves',s.game?'game':'lab','band'+s.band,'mat'+s.mat,'zone'+s.zone]
+ $$('nav button,.select button,#layers button').forEach(el=>el.setAttribute('aria-pressed',String(chosen.includes(el.dataset.do))))
 }
 function act(a){
  if(a==='home'||a==='reset')Object.assign(view,initial)
  if(a==='plus'||a==='minus')view.zoom=Math.max(.65,Math.min(1.75,view.zoom+(a==='plus'?.11:-.11)))
  Lab.act(state,a)
  sync()
- ping(a==='guess'?(state.target===state.zone?990:210):a.startsWith('zone')?250+Lab.signal(state)*7:535)
+ ping(a==='guess'?(state.target===state.zone?990:210):typeof a==='object'?280+Lab.signal(state)*6:a.startsWith('zone')?250+Lab.signal(state)*7:535)
 }
 $$('[data-do]').forEach(el=>el.onclick=()=>act(el.dataset.do))
 $('#guess').onclick=()=>act(actionKey(state))
-$('#cm').oninput=e=>{state.cm=Number(e.target.value);sync()}
+$('#cm').oninput=e=>{Lab.act(state,{cm:Number(e.target.value)});sync()}
 $('#audio').onclick=()=>{
  try{
  audio=audio||new (window.AudioContext||window.webkitAudioContext)()
@@ -86,17 +92,33 @@ $('#audio').onclick=()=>{
 function info(title,html){
  $('#dTitle').textContent=title;$('#details').innerHTML=html;$('#dialog').showModal()
 }
-$('#help').onclick=()=>info('Jak hrát', '<p><b>Laboratoř.</b> Porovnej dřevo, cihlu a beton. Nastav 0 cm pro pokus bez zdi. Pozastavením zastavíš robota i čas grafu, takže můžeš měnit vždy jen jeden parametr.</p><p><b>Výzva.</b> Vyber zóny A, B a C a porovnej odezvu. Za každý správný tip získáš bod. Hraje se pět kol.</p><p><b>Ovládání.</b> Tažením otáčíš model, tlačítky + a − měníš velikost. Ve VR namiř paprsek ovladače na panel a stiskni spoušť.</p><p><b>Co znamenají procenta?</b> Jde o výukový model. Graf ukazuje šest sekund odezvy pro právě zvolené nastavení. Aplikace nepřijímá skutečná Wi-Fi data ani nesleduje lidi.</p>')
+$('#help').onclick=()=>info('Jak hrát', '<p><b>Mapa signálu.</b> U vysílače bývá signál nejsilnější. Barvy odpovídají stupnici od 0 do 100 %. Bílé kruhy ukazují, kudy se vlny šíří. V režimu Vlny uvidíš spojení s robotem.</p><p><b>Sonda.</b> Klepni na podlahu nebo na ni ve VR namiř a stiskni spoušť. Sonda měří na pevném místě. Přepni frekvenci a porovnej výsledek. Zpět k robotovi obnoví sledování pohybu. Po výběru scény můžeš sondu posouvat také klávesami W, A, S, D a zrušit klávesou R.</p><p><b>Laboratoř.</b> Porovnej dřevo, cihlu a beton. Nastav 0 cm pro pokus bez zdi. Pozastavením zastavíš robota i čas grafu, takže můžeš měnit vždy jen jeden parametr.</p><p><b>Výzva.</b> Vyber zóny A, B a C a porovnej odezvu. Za každý správný tip získáš bod. Hraje se pět kol.</p><p><b>Ovládání.</b> Tažením otáčíš model, tlačítky + a − měníš velikost. Ve VR namiř paprsek ovladače na panel a stiskni spoušť.</p><p><b>Co znamenají procenta?</b> Jde o výukový model. Graf ukazuje šest sekund simulace. U pevné sondy uvidíš i změny po přepnutí frekvence nebo úpravě zdi. Aplikace nepřijímá skutečná Wi-Fi data ani nesleduje lidi.</p>')
 $('#close').onclick=$('#ok').onclick=()=>$('#dialog').close()
+$('#ramp').style.background='linear-gradient(to right,'+Lab.colors.join(',')+')'
 let drag=null
 vp.onpointerdown=e=>{drag=[e.clientX,e.clientY,view.angle,view.pitch];vp.setPointerCapture(e.pointerId)}
 vp.onpointermove=e=>{
  if(!drag)return
+ if(Math.hypot(e.clientX-drag[0],e.clientY-drag[1])<6&&!drag.moved)return
+ drag.moved=true
  view.angle=drag[2]+(e.clientX-drag[0])*.009;view.pitch=Math.min(1.21,Math.max(.14,drag[3]+(e.clientY-drag[1])*.007))
 }
-vp.onpointercancel=vp.onpointerup=vp.onlostpointercapture=()=>drag=null
+vp.onpointercancel=vp.onlostpointercapture=()=>drag=null
+vp.onpointerup=e=>{
+ const tap=drag&&!drag.moved&&e.isPrimary&&e.button===0
+ drag=null
+ if(!tap||!state.map||state.game)return
+ const bounds=$(graphics.renderer?'#scene':'#flat').getBoundingClientRect()
+ const p=graphics.pick(2*(e.clientX-bounds.left)/bounds.width-1,1-2*(e.clientY-bounds.top)/bounds.height)
+ if(p)act({probe:p})
+}
 vp.onkeydown=e=>{
  let a=e.key
+ if(state.map&&!state.game&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+   const key=a.toLowerCase(),move={w:[0,-.25],s:[0,.25],a:[-.25,0],d:[.25,0]}[key]
+   if(key==='r')act('follow')
+   if(move){const [x,z]=state.probe||[1,0];act({probe:[x+move[0],z+move[1]]})}
+ }
  if(['ArrowRight','ArrowLeft','ArrowUp','ArrowDown','Home','+','-',' '].includes(a))e.preventDefault()
  if(a==='ArrowRight'||a==='ArrowLeft')view.angle+=a==='ArrowLeft'?-.13:.13
  if(a==='ArrowDown'||a==='ArrowUp')view.pitch=Math.max(.14,Math.min(1.21,view.pitch+(a==='ArrowUp'?.09:-.09)))
@@ -111,7 +133,7 @@ function graph(c,w,h,s){
  c.beginPath()
  let end=0
  for(let i=0;i<=150;i++){
-   const x=(w-7)*i/150,t=s.t-6+6*i/150
+   const x=(w-7)*i/150,t=s.t-6*(150-i)/150
    end=h-4-(h-12)*Lab.signal(s,t)/100
    c.lineTo(x,end)
  }
@@ -121,6 +143,10 @@ function graph(c,w,h,s){
 }
 function meters(){
  const n=Lab.signal(state),b=$('#badge')
+ if(!state.game){
+   const p=Lab.robot(state)
+   $('#rx span').textContent='Robot · '+Math.round(Lab.field(state,p.x,p.z))+' %'
+ }
  $('#percent').textContent=n
  b.textContent=n<34?'Slabá':n<68?'Střední':'Silná';b.dataset.state=n<34?'low':n<68?'mid':'high'
  const c=plot.getContext('2d');c.setTransform(2,0,0,2,0,0);graph(c,plot.width/2,plot.height/2,state)
@@ -147,7 +173,7 @@ function animate(now){
  for(const [i,id] of ['#tx','#rx'].entries()){
    const el=$(id),[x,y]=tags[i]
    el.style.left=x+'px';el.style.top=(y-.08*vp.clientHeight)+'px'
-   el.hidden=x<47||x>vp.clientWidth-47||y<(vp.clientWidth<600?55:80)||y>vp.clientHeight*1.1||view.pitch>.95||Math.abs(Math.cos(view.angle))<.32
+   el.hidden=x<58||x>vp.clientWidth-58||y<(vp.clientWidth<600?55:80)||y>vp.clientHeight*1.1||view.pitch>.95||Math.abs(Math.cos(view.angle))<.32
  }
  if(now-lastGraph>62){meters();lastGraph=now}
 }

@@ -7,6 +7,9 @@ function panelActions(s){
  add('game','Výzva',804,26,218,s.game,82)
  add('exit','Ukončit VR',1120,26,280,false,82)
  if(!s.game){
+  const pinned=s.map&&s.probe
+  add(s.map?'waves':'map',s.map?(pinned?'Vlny':'Zobrazit vlny'):'Mapa signálu',40,490,pinned?147:420,false,78)
+  if(pinned)add('follow','K robotovi',203,490,257,false,78)
   ;['Dřevo','Cihla','Beton'].forEach((m,i)=>add('mat'+i,m,510+303*i,144,285,s.mat===i))
   add('thinner','− 5 cm',510,255,255)
   add('thicker','+ 5 cm',1140,255,261)
@@ -35,11 +38,16 @@ function paintPanel(c,s,hover){
  c.clearRect(0,0,1440,600)
  c.fillStyle='#f9fbff';c.beginPath();c.roundRect(0,0,1440,600,45);c.fill()
  text('Ozvěna XR',49,69,55,ink)
- text('SIMULACE WI-FI',47,151,27,blue)
- text(s.game?'Odezva zóny '+'ABC'[s.zone]:'Síla signálu',45,216,40)
+ text(s.map&&!s.game?'SIMULACE WI-FI  ·  MAPA':'SIMULACE WI-FI',47,151,27,blue)
+ text(s.game?'Odezva zóny '+'ABC'[s.zone]:s.probe?'Signál u sondy':'Signál u robota',45,216,40)
  text(Lab.signal(s)+' %',40,307,111,blue)
- c.save();c.translate(45,380);graph(c,410,96,s);c.restore()
- text('Namiř a stiskni spoušť',45,539,31,'#4e6483')
+ c.save();c.translate(45,369);graph(c,410,s.map&&!s.game?51:89,s);c.restore()
+ if(s.map&&!s.game){
+  const bar=c.createLinearGradient(128,0,354,0)
+  Lab.colors.forEach((v,i)=>bar.addColorStop(i/(Lab.colors.length-1),v))
+  c.fillStyle=bar;c.fillRect(128,443,226,17)
+  text('0 %',45,452,28);text('100 %',458,452,28,ink,'right')
+ }else if(s.game)text('Namiř a stiskni spoušť',45,539,31,'#4e6483')
  if(!s.game)text(s.cm?s.cm+' cm':'Bez zdi',950,301,43,ink,'center')
  else{
   text(s.done?'Výsledek':'Kolo '+s.round+' / 5',518,181,42)
@@ -84,6 +92,7 @@ function makeRig(g){
  let center=true,paintTime=-1,previous='',dirty=true,space=null
  const m=new T.Matrix4(),local=new T.Matrix4(),up=new T.Vector3(0,1,0)
  const origin=new T.Vector3(),dir=new T.Vector3(),end=new T.Vector3()
+ const table=new T.Ray(),inverse=new T.Matrix4(),point=new T.Vector3()
  function aim(frame,src,ray){
    if(!space||!src)return null
    const pose=frame.getPose(src.targetRaySpace,space)
@@ -91,14 +100,19 @@ function makeRig(g){
    local.copy(anchor.matrixWorld).invert().multiply(m.fromArray(pose.transform.matrix))
    origin.setFromMatrixPosition(local);dir.set(0,0,-1).transformDirection(local)
    const hit=Lab.hit(origin.toArray(),dir.toArray(),VR.depth,VR.cy,VR.w,VR.h)
+   let sample=null
+   if(state.map&&!state.game&&!hit){
+     table.set(origin,dir).applyMatrix4(inverse.copy(g.root.matrix).invert())
+     sample=Lab.floorHit(table.origin.toArray(),table.direction.toArray())
+   }
    if(ray){
-    const len=hit?(-VR.depth-origin.z)/dir.z:1.75
+    const len=hit?(-VR.depth-origin.z)/dir.z:sample?point.set(sample[0],0,sample[1]).applyMatrix4(g.root.matrix).distanceTo(origin):1.75
     end.copy(origin).addScaledVector(dir,len)
     ray.line.visible=true;ray.line.position.lerpVectors(origin,end,.5);ray.line.scale.y=len
     ray.line.quaternion.setFromUnitVectors(up,dir)
-    ray.dot.visible=!!hit;ray.dot.position.copy(end).addScaledVector(dir,-.012)
+    ray.dot.visible=!!(hit||sample);ray.dot.position.copy(end).addScaledVector(dir,-.012)
    }
-   return findButton(panelActions(state),hit)
+   return sample?{probe:sample}:findButton(panelActions(state),hit)
  }
  function select(e){
    const key=aim(e.frame,e.inputSource)
@@ -122,7 +136,7 @@ function makeRig(g){
    for(let i=0;i<2;i++){
     const r=rays[i];r.line.visible=r.dot.visible=false
     const a=aim(f,xrSession.inputSources[i],r)
-    if(a)hits.push(a)
+    if(typeof a==='string')hits.push(a)
    }
    const next=hits.join(',')
    if(dirty||next!==previous||now-paintTime>100){

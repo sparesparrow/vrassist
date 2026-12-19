@@ -27,8 +27,9 @@ const softwareDraw=(()=>{
   let src,tw,th
   if(tex){
     const c=tex.image;tw=c.width;th=c.height
-    if(!samples.has(tex))samples.set(tex,c.getContext('2d').getImageData(0,0,tw,th).data)
-    src=samples.get(tex)
+    if(samples.get(tex)?.version!==tex.version)
+      samples.set(tex,{version:tex.version,pixels:c.getContext('2d').getImageData(0,0,tw,th).data})
+    src=samples.get(tex).pixels
   }
   if(!coords.has(g)){
     const base=new Float32Array(p.length)

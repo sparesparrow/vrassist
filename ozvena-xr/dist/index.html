@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="style.css">
 <script id="lab">
 const Lab = (()=>{
- const fresh=()=>({t:0,band:0,mat:1,cm:20,paused:false,speed:1,game:false,score:0,round:0,zone:1,target:-1,reveal:false,done:false})
+ const fresh=()=>({t:0,band:0,mat:1,cm:20,paused:false,speed:1,map:true,probe:null,history:[],game:false,score:0,round:0,zone:1,target:-1,reveal:false,done:false})
  function round(s){
    s.target=Math.floor(Math.random()*3)
    s.zone=1;s.reveal=false;s.round++
@@ -23,23 +23,60 @@ const Lab = (()=>{
      if(a==='next'&&s.reveal&&!s.done){if(s.round===5)s.done=true;else round(s)}
      return
    }
+   const point=s.probe,previous=point?signal(s):null
+   if(a==='map')s.map=true
+   if(a==='waves'){s.map=false;s.probe=null}
+   if(a==='follow')s.probe=null
+   if(s.map&&Array.isArray(a?.probe)&&onTable(...a.probe))s.probe=[...a.probe]
    if(a==='pause')s.paused=!s.paused
    if(a==='speed')s.speed=s.speed===1?2:s.speed===2?.5:1
    if(/^mat[012]$/.test(a))s.mat=Number(a[3])
    if(/^band[01]$/.test(a))s.band=Number(a[4])
+   if(Number.isFinite(a?.cm))s.cm=Math.max(0,Math.min(50,a.cm))
    if(a==='thicker'||a==='thinner')s.cm=Math.max(0,Math.min(50,s.cm+(a==='thicker'?5:-5)))
+   // Store intervals at one location only. Edits at the same paused instant share a boundary.
+   if(point!==s.probe)s.history=[]
+   else if(point&&previous!==signal(s)){
+     const h=s.history
+     while(h.length&&h[0].until<=s.t-6)h.shift()
+     if(!h.length||h[h.length-1].until<s.t)h.push({until:s.t,value:previous})
+   }
  }
  function tick(s,dt){if(s.game||!s.paused)s.t+=dt*(s.game?1:s.speed)}
- function robot(s){
+ function robot(s,t=s.t){
    if(s.game&&!s.reveal)return null
-   return s.game?{x:2.56,z:(s.target-1)*1.46}:{x:2.55+.58*Math.sin(s.t*1.03),z:1.26*Math.sin(s.t*.515)}
+   return s.game?{x:2.56,z:(s.target-1)*1.46}:{x:2.55+.58*Math.sin(t*1.03),z:1.26*Math.sin(t*.515)}
  }
- // Dimensionless teaching model, not a radio measurement.
+ // A horizontal section of an illustrative field. The readings are relative, not dBm.
+ const colors=['#352681','#365ce9','#1bb1ef','#27d6be','#b1e762','#ffb632']
+ const inside=(v,lo,hi)=>Math.max(lo,Math.min(v,hi))
+ const onTable=(x,z)=>Math.abs(x)<=4.41&&Math.abs(z)<=2.415
+ function floorHit(o,d){
+   if(d[1]>=-1e-6||o[1]<=0)return null
+   const t=-o[1]/d[1],x=o[0]+t*d[0],z=o[2]+t*d[2]
+   return onTable(x,z)?[x,z]:null
+ }
+ function field(s,x,z){
+   const dx=x+2.86, r2=dx*dx+z*z
+   const direct=100/(1+.029*r2*(s.band?1.34:1))
+   if(s.cm===0||x<=0)return direct
+   // Project the transmitter-to-sample line onto x=0. Fade only near the two wall ends.
+   const crossZ=Math.abs(2.86*z/dx)
+   const coverage=inside((1.89-crossZ)/.14,0,1)
+   const loss=s.cm*[.007,.019,.038][s.mat]*(s.band?1.52:1)*Math.sqrt(r2)/dx
+   return direct*(1-coverage*(1-Math.exp(-loss)))
+ }
  function signal(s,t=s.t){
-   const ripple=3.1*Math.sin(t*5)+1.4*Math.cos(9*t)+1.1*Math.sin(20*t)+2*Math.sin(t*2.7)
-   if(s.game)return Math.round([85,48,17][Math.abs(s.target-s.zone)]+ripple)
-   const loss=s.cm*[.007,.019,.038][s.mat]*(s.band?1.52:1)
-   return Math.round(Math.max(1,Math.min(100,(93+ripple-4*Math.sin(t*1.03))*Math.exp(-loss)*(s.band?.91:1))))
+   if(s.game){
+     const ripple=3.1*Math.sin(t*5)+1.4*Math.cos(9*t)+1.1*Math.sin(20*t)+2*Math.sin(t*2.7)
+     return Math.round([85,48,17][Math.abs(s.target-s.zone)]+ripple)
+   }
+   if(s.probe){
+     if(t<s.t)for(const step of s.history)if(t<step.until)return step.value
+     return Math.round(field(s,...s.probe))
+   }
+   const p=robot(s,t)
+   return Math.round(field(s,p.x,p.z))
  }
  // Intersection of a controller ray with a front-facing panel at z = -depth.
  function hit(o,d,depth,cy,w,h){
@@ -47,7 +84,7 @@ const Lab = (()=>{
    const t=(-depth-o[2])/d[2], u=.5+(o[0]+t*d[0])/w, v=.5-(o[1]+t*d[1]-cy)/h
    return t>0&&u>=0&&u<=1&&v>=0&&v<=1?[u,v]:null
  }
- return {fresh,act,signal,tick,robot,hit}
+ return {fresh,act,signal,tick,robot,hit,field,colors,floorHit}
 })()
 </script>
 </head>
@@ -66,9 +103,12 @@ const Lab = (()=>{
   <div class="intro">
     <div class="eyebrow"><i></i><span id="flag">Simulace Wi-Fi</span></div>
     <h1 id="title">Signál za zdí</h1>
-    <p id="subtitle">Změň vlastnosti zdi a sleduj, kolik signálu projde.</p>
+    <p id="subtitle">Klepnutím do mapy umístíš sondu. Tažením otočíš scénu.</p>
+    <div id="layers" class="capsule" role="group" aria-label="Zobrazení signálu">
+      <button data-do="map" data-icon="map">Mapa</button><button data-do="waves" data-icon="waves">Vlny</button>
+    </div>
   </div>
-  <div id="viewport" tabindex="0" aria-label="3D model laboratoře. Tažením nebo šipkami otáčej pohled.">
+  <div id="viewport" tabindex="0" aria-label="3D model laboratoře. Tažením nebo šipkami otáčej pohled. Na mapě umístíš sondu klepnutím nebo klávesami W, A, S, D. Klávesou R se vrátíš k robotovi.">
     <canvas id="scene"></canvas><canvas id="flat" hidden></canvas>
     <div class="tag" id="tx"><i></i>Vysílač</div>
     <div class="tag" id="rx"><i></i><span>Robot</span></div>
@@ -78,6 +118,7 @@ const Lab = (()=>{
      <button id="play" data-do="pause" data-icon="pause" title="Pozastavit"></button>
      <button id="speed" data-do="speed" title="Změnit rychlost">1×</button>
     </div>
+    <div id="legend" aria-label="Stupnice simulované síly signálu"><span>0 %</span><div id="ramp"></div><span>100 %</span></div>
     <div id="viewhint"><span data-icon="move"></span>Tažením otočíš scénu</div>
     <div class="capsule">
       <button data-do="minus" data-icon="minus" title="Oddálit"></button>
@@ -90,7 +131,8 @@ const Lab = (()=>{
  <section class="card signal">
    <div class="row"><h2><span data-icon="signal"></span><span id="measure">Síla signálu</span></h2>
    <div id="badge">Střední</div></div>
-   <div id="level"><strong id="percent">64</strong><span>%</span></div>
+   <div id="level"><strong id="percent">37</strong><span>%</span></div>
+   <button id="follow" data-do="follow" data-icon="target" hidden>Zpět k robotovi</button>
    <canvas id="plot" role="img" aria-label="Průběh simulovaného signálu za posledních šest sekund"></canvas>
    <div class="row ticks"><span>−6 s</span><span>−3 s</span><span>Teď</span></div>
  </section>
