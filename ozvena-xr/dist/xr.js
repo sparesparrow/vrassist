@@ -1,15 +1,18 @@
 'use strict';
 // Pixel coordinates are shared by the canvas and controller hit test.
+// live (app.js) exists only on the page; the tests load this file without it.
+const liveLinks=()=>typeof live==='undefined'||!live.store?-1:live.store.order.length
 function panelActions(s){
  const items=[]
  function add(action,label,x,y,w,active=false,h=91){items.push({action,label,x,y,w,h,active})}
- add('lab','Laboratoř',537,26,252,!s.game,82)
+ add('lab','Laboratoř',537,26,252,!s.game&&!s.live,82)
  add('game','Výzva',804,26,218,s.game,82)
  add('exit','Ukončit VR',1120,26,280,false,82)
  if(!s.game){
-  const pinned=s.map&&s.probe
-  add(s.map?'waves':'map',s.map?(pinned?'Vlny':'Zobrazit vlny'):'Mapa signálu',40,490,pinned?147:420,false,78)
+  const pinned=s.map&&s.probe,links=liveLinks(),switcher=s.live&&!pinned&&links>1
+  add(s.map?'waves':'map',s.map?(pinned||switcher?'Vlny':'Zobrazit vlny'):(switcher?'Mapa':'Mapa signálu'),40,490,pinned||switcher?147:420,false,78)
   if(pinned)add('follow','K robotovi',203,490,257,false,78)
+  else if(switcher)add('nextlink','Další zdroj',203,490,257,false,78)
   ;['Dřevo','Cihla','Beton'].forEach((m,i)=>add('mat'+i,m,510+303*i,144,285,s.mat===i))
   add('thinner','− 5 cm',510,255,255)
   add('thicker','+ 5 cm',1140,255,261)
@@ -17,7 +20,8 @@ function panelActions(s){
   add('band1','5 GHz',958,366,443,s.band===1)
   add('pause',s.paused?'Pokračovat':'Pozastavit',510,477,314,s.paused)
   add('speed',String(s.speed).replace('.',',')+'×',843,477,173)
-  add('reset','Obnovit',1035,477,366)
+  if(links>=0){add('reset','Obnovit',1035,477,170);add('live','Živě',1222,477,179,s.live)}
+  else add('reset','Obnovit',1035,477,366)
  }else{
    if(!s.reveal)['A','B','C'].forEach((l,i)=>add('zone'+i,'Zóna '+l,510+303*i,302,285,s.zone===i,110))
    add(s.done?'game':s.reveal?'next':'guess',s.done?'Hrát znovu':s.reveal?(s.round===5?'Výsledek':'Další kolo'):'Potvrdit zónu '+'ABC'[s.zone],510,441,891,true,122)
@@ -38,8 +42,9 @@ function paintPanel(c,s,hover){
  c.clearRect(0,0,1440,600)
  c.fillStyle='#f9fbff';c.beginPath();c.roundRect(0,0,1440,600,45);c.fill()
  text('Ozvěna XR',49,69,55,ink)
- text(s.map&&!s.game?'SIMULACE WI-FI  ·  MAPA':'SIMULACE WI-FI',47,151,27,blue)
- text(s.game?'Odezva zóny '+'ABC'[s.zone]:s.probe?'Signál u sondy':'Signál u robota',45,216,40)
+ const measured=s.live&&!s.probe&&!s.game
+ text(measured?'ŽIVÁ DATA PŘES JOIN':s.map&&!s.game?'SIMULACE WI-FI  ·  MAPA':'SIMULACE WI-FI',47,151,27,blue)
+ text(s.game?'Odezva zóny '+'ABC'[s.zone]:s.probe?'Signál u sondy':measured?'Živě · '+(liveName()||'čekám'):'Signál u robota',45,216,40,ink,'left',450)
  text(Lab.signal(s)+' %',40,307,111,blue)
  c.save();c.translate(45,369);graph(c,410,s.map&&!s.game?51:89,s);c.restore()
  if(s.map&&!s.game){
