@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f9fc">
+<title>Ozvěna XR • Signál za zdí</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%232d5bff'/%3E%3Cpath fill='none' stroke='white' stroke-width='3' d='M7 14Q16 5 25 14M11 18Q16 13 21 18M15 22h2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script id="lab">
+const Lab = (()=>{
+ const fresh=()=>({t:0,band:0,mat:1,cm:20,paused:false,speed:1,map:true,probe:null,history:[],game:false,score:0,round:0,zone:1,target:-1,reveal:false,done:false,live:false,feed:[],motion:null})
+ function round(s){
+   s.target=Math.floor(Math.random()*3)
+   s.zone=1;s.reveal=false;s.round++
+ }
+ function act(s,a){
+   if(a==='game'&&(!s.game||s.done)){s.game=true;s.done=false;s.score=0;s.round=0;round(s)}
+   if(a==='lab'){s.game=s.done=s.reveal=s.live=false}
+   if(a==='live'&&!s.game){s.live=!s.live;s.feed=[];s.motion=null;if(s.live)s.probe=null}
+   if(a==='reset')Object.assign(s,fresh())
+   if(s.game){
+     if(/^zone[012]$/.test(a)&&!s.reveal)s.zone=Number(a[4])
+     if(a==='guess'&&!s.reveal&&!s.done){s.reveal=true;if(s.zone===s.target)s.score++}
+     if(a==='next'&&s.reveal&&!s.done){if(s.round===5)s.done=true;else round(s)}
+     return
+   }
+   const point=s.probe,previous=point?signal(s):null
+   if(a==='map')s.map=true
+   if(a==='waves'){s.map=false;s.probe=null}
+   if(a==='follow')s.probe=null
+   if(s.map&&Array.isArray(a?.probe)&&onTable(...a.probe)){s.probe=[...a.probe];s.live=false}
+   if(a==='pause')s.paused=!s.paused
+   if(a==='speed')s.speed=s.speed===1?2:s.speed===2?.5:1
+   if(/^mat[012]$/.test(a))s.mat=Number(a[3])
+   if(/^band[01]$/.test(a))s.band=Number(a[4])
+   if(Number.isFinite(a?.cm))s.cm=Math.max(0,Math.min(50,a.cm))
+   if(a==='thicker'||a==='thinner')s.cm=Math.max(0,Math.min(50,s.cm+(a==='thicker'?5:-5)))
+   // Store intervals at one location only. Edits at the same paused instant share a boundary.
+   if(point!==s.probe)s.history=[]
+   else if(point&&previous!==signal(s)){
+     const h=s.history
+     while(h.length&&h[0].until<=s.t-6)h.shift()
+     if(!h.length||h[h.length-1].until<s.t)h.push({until:s.t,value:previous})
+   }
+ }
+ // Live readings run on the wall clock: pause and speed do not apply to them.
+ function tick(s,dt){if(s.game||s.live||!s.paused)s.t+=dt*(s.game||s.live?1:s.speed)}
+ // Measured points from Live.value(); age = seconds before the newest reading. Ten seconds are kept for the graph.
+ function feed(s,points,motion=s.motion){
+   if(!s.live)return
+   const add=points.filter(p=>Number.isFinite(p.v)&&Number.isFinite(p.age)).map(p=>({t:s.t-Math.max(0,p.age),v:Math.max(0,Math.min(100,p.v))}))
+   // A new batch replaces whatever was shown for the same span, so a late batch never interleaves.
+   if(add.length){const from=Math.min(...add.map(p=>p.t));s.feed=s.feed.filter(p=>p.t<from).concat(add)}
+   s.feed.sort((a,b)=>a.t-b.t)
+   while(s.feed.length>1&&s.feed[1].t<s.t-10)s.feed.shift()
+   s.motion=motion
+ }
+ function robot(s,t=s.t){
+   if(s.game&&!s.reveal)return null
+   return s.game?{x:2.56,z:(s.target-1)*1.46}:{x:2.55+.58*Math.sin(t*1.03),z:1.26*Math.sin(t*.515)}
+ }
+ // A horizontal section of an illustrative field. The readings are relative, not dBm.
+ const colors=['#352681','#365ce9','#1bb1ef','#27d6be','#b1e762','#ffb632']
+ const inside=(v,lo,hi)=>Math.max(lo,Math.min(v,hi))
+ const onTable=(x,z)=>Math.abs(x)<=4.41&&Math.abs(z)<=2.415
+ function floorHit(o,d){
+   if(d[1]>=-1e-6||o[1]<=0)return null
+   const t=-o[1]/d[1],x=o[0]+t*d[0],z=o[2]+t*d[2]
+   return onTable(x,z)?[x,z]:null
+ }
+ function field(s,x,z){
+   const dx=x+2.86, r2=dx*dx+z*z
+   const direct=100/(1+.029*r2*(s.band?1.34:1))
+   if(s.cm===0||x<=0)return direct
+   // Project the transmitter-to-sample line onto x=0. Fade only near the two wall ends.
+   const crossZ=Math.abs(2.86*z/dx)
+   const coverage=inside((1.89-crossZ)/.14,0,1)
+   const loss=s.cm*[.007,.019,.038][s.mat]*(s.band?1.52:1)*Math.sqrt(r2)/dx
+   return direct*(1-coverage*(1-Math.exp(-loss)))
+ }
+ function signal(s,t=s.t){
+   if(s.game){
+     const ripple=3.1*Math.sin(t*5)+1.4*Math.cos(9*t)+1.1*Math.sin(20*t)+2*Math.sin(t*2.7)
+     return Math.round([85,48,17][Math.abs(s.target-s.zone)]+ripple)
+   }
+   if(s.live&&!s.probe){
+     let v=s.feed.length?s.feed[0].v:0
+     for(const p of s.feed)if(p.t<=t)v=p.v
+     return Math.round(v)
+   }
+   if(s.probe){
+     if(t<s.t)for(const step of s.history)if(t<step.until)return step.value
+     return Math.round(field(s,...s.probe))
+   }
+   const p=robot(s,t)
+   return Math.round(field(s,p.x,p.z))
+ }
+ // Intersection of a controller ray with a front-facing panel at z = -depth.
+ function hit(o,d,depth,cy,w,h){
+   if(d[2]>=-1e-5)return null
+   const t=(-depth-o[2])/d[2], u=.5+(o[0]+t*d[0])/w, v=.5-(o[1]+t*d[1]-cy)/h
+   return t>0&&u>=0&&u<=1&&v>=0&&v<=1?[u,v]:null
+ }
+ return {fresh,act,signal,tick,feed,robot,hit,field,colors,floorHit}
+})()
+</script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 42 39" width="42" height="39" aria-hidden="true"><g fill="none" stroke="#285cf6" stroke-width="4.3" stroke-linecap="round"><path d="M4 17v6M12.5 9v21M21 3v33M29.5 9v21M38 17v6"/></g></svg>Ozvěna <span>XR</span></div>
+  <nav aria-label="Režim"><button data-do="lab" data-icon="lab">Laboratoř</button><button data-do="game" data-icon="target">Výzva</button><button data-do="live" data-icon="signal" id="livebtn" hidden>Živě</button></nav>
+  <div class="toptools">
+   <button id="audio" data-icon="mute" class="icon" title="Zapnout zvuk"></button>
+   <button id="help" class="icon" data-icon="help" title="Návod"></button>
+   <button id="vr" class="primary" data-icon="vr">Spustit VR</button>
+  </div>
+</header>
+<main>
+<section id="world">
+  <div class="intro">
+    <div class="eyebrow"><i></i><span id="flag">Simulace Wi-Fi</span></div>
+    <h1 id="title">Signál za zdí</h1>
+    <p id="subtitle">Klepnutím do mapy umístíš sondu. Tažením otočíš scénu.</p>
+    <div id="layers" class="capsule" role="group" aria-label="Zobrazení signálu">
+      <button data-do="map" data-icon="map">Mapa</button><button data-do="waves" data-icon="waves">Vlny</button>
+    </div>
+  </div>
+  <div id="viewport" tabindex="0" aria-label="3D model laboratoře. Tažením nebo šipkami otáčej pohled. Na mapě umístíš sondu klepnutím nebo klávesami W, A, S, D. Klávesou R se vrátíš k robotovi.">
+    <canvas id="scene"></canvas><canvas id="flat" hidden></canvas>
+    <div class="tag" id="tx"><i></i>Vysílač</div>
+    <div class="tag" id="rx"><i></i><span>Robot</span></div>
+  </div>
+  <div class="toolbar">
+    <div class="capsule" id="timebar">
+     <button id="play" data-do="pause" data-icon="pause" title="Pozastavit"></button>
+     <button id="speed" data-do="speed" title="Změnit rychlost">1×</button>
+    </div>
+    <div id="legend" aria-label="Stupnice simulované síly signálu"><span>0 %</span><div id="ramp"></div><span>100 %</span></div>
+    <div id="viewhint"><span data-icon="move"></span>Tažením otočíš scénu</div>
+    <div class="capsule">
+      <button data-do="minus" data-icon="minus" title="Oddálit"></button>
+      <button data-do="home" data-icon="home" title="Výchozí pohled"></button>
+      <button data-do="plus" data-icon="plus" title="Přiblížit"></button>
+    </div>
+  </div>
+</section>
+<aside>
+ <section class="card signal">
+   <div class="row"><h2><span data-icon="signal"></span><span id="measure">Síla signálu</span></h2>
+   <div id="badge">Střední</div></div>
+   <div id="level"><strong id="percent">37</strong><span>%</span></div>
+   <button id="follow" data-do="follow" data-icon="target" hidden>Zpět k robotovi</button>
+   <div id="liveinfo" hidden><span id="livetext" aria-live="polite"></span><button id="nextlink" data-do="nextlink" title="Přepnout měřené zařízení"></button></div>
+   <canvas id="plot" role="img" aria-label="Průběh simulovaného signálu za posledních šest sekund"></canvas>
+   <div class="row ticks"><span>−6 s</span><span>−3 s</span><span>Teď</span></div>
+ </section>
+ <section class="card" id="settings">
+   <div class="row"><h2><span data-icon="settings"></span>Nastavení</h2><button class="icon" data-icon="reset" data-do="reset" title="Obnovit nastavení"></button></div>
+   <h3>Materiál zdi</h3>
+   <div class="select materials"><button data-do="mat0">Dřevo</button><button data-do="mat1">Cihla</button><button data-do="mat2">Beton</button></div>
+   <label class="row" for="cm">Tloušťka zdi <output id="thick">20 cm</output></label>
+   <input type="range" min="0" max="50" step="5" value="20" id="cm">
+   <div class="row ticks"><span>0 cm</span><span>50 cm</span></div>
+   <h3>Frekvence Wi-Fi</h3>
+   <div class="select bands"><button data-do="band0">2,4 GHz</button><button data-do="band1">5 GHz</button></div>
+ </section>
+ <section class="card" id="challenge" hidden>
+   <div class="row"><h2 id="round"></h2><b id="score"></b></div>
+   <p id="msg" aria-live="polite"></p>
+   <div class="select zones"><button data-do="zone0">A</button><button data-do="zone1">B</button><button data-do="zone2">C</button></div>
+   <button id="guess" class="primary"></button>
+ </section>
+</aside>
+</main>
+<dialog id="dialog" aria-labelledby="dTitle">
+ <div class="row"><h2 id="dTitle"></h2><button class="icon" id="close" title="Zavřít" data-icon="close"></button></div>
+ <div id="details"></div>
+ <button class="primary" id="ok">Rozumím</button>
+</dialog>
+<script src="three.min.js"></script>
+<script src="rounded.js"></script>
+<script src="software.js"></script>
+<script src="scene.js"></script>
+<script src="live.js"></script>
+<script src="app.js"></script>
+<script src="xr.js"></script>
+</body></html>
